@@ -142,6 +142,10 @@ def test_sg_ready_option_mapping():
     }
     # Substrings like "unlock" or "offset" must never be misclassified as BLOCK.
     assert sg_ready_options(["Normal", "Unlock", "Offset"]) == {HpMode.NORMAL: "Normal"}
+    # German: compounds and participles block, "Entsperrt" (unlocked) does not.
+    for option in ("Gesperrt", "Netzsperre", "EVU-Sperre", "Sperrzeit"):
+        assert sg_ready_options(["Normal", option]) == {HpMode.NORMAL: "Normal", HpMode.BLOCK: option}
+    assert sg_ready_options(["Normal", "Entsperrt"]) == {HpMode.NORMAL: "Normal"}
 
 
 # --- EV -----------------------------------------------------------------------

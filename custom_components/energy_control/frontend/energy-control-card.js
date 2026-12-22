@@ -197,6 +197,9 @@ class EnergyControlCard extends HTMLElement {
   // ------------------------------------------------------------------ render
   _render() {
     if (!this.shadowRoot) return;
+    // The hovered chart is replaced below and never fires pointerleave.
+    this._hovering = false;
+    this._renderPending = false;
     // Every update re-renders: keep the horizontal scroll position per tab.
     const scroller = this.shadowRoot.querySelector(".scroll");
     if (scroller) this._scroll[this._renderedTab] = { left: scroller.scrollLeft, atEnd: scroller.scrollLeft + scroller.clientWidth >= scroller.scrollWidth - 2 };

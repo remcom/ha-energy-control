@@ -113,7 +113,7 @@ SOC_PUSH_THROTTLE_S = 30.0
 
 
 def _valid_history_hours(value: object) -> float:
-    result = float(value)  # type: ignore[arg-type]
+    result = vol.Coerce(float)(value)
     if not isfinite(result) or not 0 <= result <= MAX_HISTORY_HOURS:
         raise vol.Invalid(f"history_hours must be between 0 and {MAX_HISTORY_HOURS}")
     return result

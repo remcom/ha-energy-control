@@ -20,7 +20,8 @@ from .optimizer import Action
 
 
 def _finite(value: object) -> float:
-    result = float(value)  # type: ignore[arg-type]
+    """Coerce to a finite float; anything else is a validation error."""
+    result = vol.Coerce(float)(value)
     if not isfinite(result):
         raise vol.Invalid("Value must be finite")
     return result

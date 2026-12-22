@@ -75,6 +75,7 @@ WRITE_TOLERANCE_W = 5.0
 PV_LIMIT_HYSTERESIS_W = 40.0
 REPLAN_SOC_DEVIATION = 5.0  # % points
 REPLAN_MIN_INTERVAL_S = 60  # minimum plan age before a drift-triggered replan
+DESS_ACK_TIMEOUT = timedelta(minutes=5)  # initial takeover: report a missing DESS off acknowledgement
 STORE_DISPATCHED = "_ess_dispatched"
 STORE_UNITS = "_units"
 STORE_CURTAILING = "_curtailing"  # extra key in the originals store
@@ -140,6 +141,7 @@ class VictronController:
         # actuator states lag behind the writes.
         self.reload_config: dict[str, Any] | None = None
         self._dess_attempt: datetime | None = None
+        self._dess_wait_since: datetime | None = None
         self._guard_replan: datetime | None = None
 
     # --- lifecycle ---------------------------------------------------------
@@ -486,6 +488,7 @@ class VictronController:
                 self._notify()
                 return
             await self._set_dess_off()
+            self._dess_wait_since = None
             desired = desired_for(
                 action,
                 battery_kw=battery_kw,
@@ -552,6 +555,9 @@ class VictronController:
                 self.status = "waiting_for_dess"
                 self.desired = None
                 self.last_error = str(err)
+                self._dess_wait_since = self._dess_wait_since or now
+                if now - self._dess_wait_since >= DESS_ACK_TIMEOUT:
+                    self._control_failed_issue(self.last_error)
                 self._notify()
                 return
             # DESS was re-enabled after we dispatched commands: treat as error and neutralize.
@@ -567,15 +573,7 @@ class VictronController:
             self.desired = None
             self.last_error = str(err)
             _LOGGER.warning("Energy Control could not apply %s: %s", action, err)
-            ir.async_create_issue(
-                self.hass,
-                DOMAIN,
-                "control_failed",
-                is_fixable=False,
-                severity=ir.IssueSeverity.WARNING,
-                translation_key="control_failed",
-                translation_placeholders={"error": str(err)},
-            )
+            self._control_failed_issue(str(err))
         except HomeAssistantError as err:
             self.status = "error"
             if self._ess_dispatched:
@@ -592,16 +590,19 @@ class VictronController:
             self.desired = None
             self.last_error = str(err)
             _LOGGER.warning("Energy Control could not apply %s: %s", action, err)
-            ir.async_create_issue(
-                self.hass,
-                DOMAIN,
-                "control_failed",
-                is_fixable=False,
-                severity=ir.IssueSeverity.WARNING,
-                translation_key="control_failed",
-                translation_placeholders={"error": str(err)},
-            )
+            self._control_failed_issue(str(err))
         self._notify()
+
+    def _control_failed_issue(self, error: str) -> None:
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            "control_failed",
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="control_failed",
+            translation_placeholders={"error": error},
+        )
 
     def _validate_capabilities(self) -> None:
         """All ESS actions need directional limits and a feed-in cap.
@@ -795,15 +796,7 @@ class VictronController:
             _LOGGER.error("Energy Control could not restore all original ESS settings: %s", "; ".join(errors))
             self.status = "restore_failed"
             self.last_error = "; ".join(errors)
-            ir.async_create_issue(
-                self.hass,
-                DOMAIN,
-                "control_failed",
-                is_fixable=False,
-                severity=ir.IssueSeverity.WARNING,
-                translation_key="control_failed",
-                translation_placeholders={"error": self.last_error},
-            )
+            self._control_failed_issue(self.last_error)
             return
         self.active = False
         self._ess_dispatched = False
@@ -813,6 +806,7 @@ class VictronController:
         ir.async_delete_issue(self.hass, DOMAIN, "control_failed")
         self._originals = None
         self._pv_original_meta = None
+        self._dess_wait_since = None
         await self._store.async_remove()
         _LOGGER.info("Energy Control released ESS control")
 
@@ -849,6 +843,20 @@ class VictronController:
         await self._restore_store.async_save(self.pending_restores)
         self._restore_issue()
 
+    @staticmethod
+    def _native_restore_value(restore: dict[str, Any]) -> Any:
+        """Value to restore in the entity's own unit (numbers are stored in W)."""
+        value = restore["value"]
+        if restore["kind"] == "select":
+            return value
+        if restore.get("raw") is not None:
+            return restore["raw"]
+        if restore["pv_unit"]:
+            value = to_entity_value(value, restore["pv_unit"], restore["pv_max_w"])
+        if restore["unit"] == "kW" and restore["pv_unit"] != PV_UNIT_PERCENT:
+            value /= 1000
+        return value
+
     def _restore_issue(self) -> None:
         issue_id = f"pending_restores_{self.coordinator.config_entry.entry_id}"
         if not self.pending_restores:
@@ -857,7 +865,7 @@ class VictronController:
         parts = []
         for entity_id, restore in self.pending_restores.items():
             unit = f" {restore['unit']}" if restore.get("unit") else ""
-            parts.append(f"{entity_id}={restore['value']}{unit}")
+            parts.append(f"{entity_id}={self._native_restore_value(restore)}{unit}")
         summary = ", ".join(parts)
         ir.async_create_issue(
             self.hass,
@@ -879,20 +887,12 @@ class VictronController:
                 state = self.hass.states.get(entity_id)
                 if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
                     continue
-                value = restore["value"]
+                value = self._native_restore_value(restore)
                 if restore["kind"] == "select":
                     if state.state != value:
                         await self._select(entity_id, value)
                         continue  # require readback before clearing persistent recovery
                 else:
-                    if restore.get("raw") is not None:
-                        value = restore["raw"]
-                    elif restore["pv_unit"]:
-                        value = to_entity_value(value, restore["pv_unit"], restore["pv_max_w"])
-                        if restore["pv_unit"] != PV_UNIT_PERCENT and restore["unit"] == "kW":
-                            value /= 1000
-                    elif restore["unit"] == "kW":
-                        value /= 1000
                     if state.attributes.get("unit_of_measurement") != restore["unit"]:
                         continue  # changed units require human reconciliation
                     current = to_float(state.state)

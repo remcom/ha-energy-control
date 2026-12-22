@@ -59,7 +59,9 @@ EV_CHARGE_EFFICIENCY = 0.9
 MODE_PATTERNS: dict[HpMode, tuple[re.Pattern[str], ...]] = {
     HpMode.BLOCK: (
         re.compile(r"(?:^|[^a-z])(?:evu|lock|off)(?:$|[^a-z])"),
-        re.compile(r"(?:^|[^a-z])(?:block|sperr)"),
+        re.compile(r"(?:^|[^a-z])block"),
+        # German compounds and participles ("Netzsperre", "Gesperrt"), but not "Entsperrt" (unlocked).
+        re.compile(r"(?<!ent)sperr"),
     ),
     HpMode.NORMAL: (re.compile(r"(?:^|[^a-z])normal"),),
     HpMode.COMFORT: (re.compile(r"(?:^|[^a-z])(?:comfort|recommend|increase)"),),
