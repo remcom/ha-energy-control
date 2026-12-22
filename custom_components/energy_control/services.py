@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from math import isfinite
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntryState
@@ -17,6 +18,15 @@ from .data import EnergyControlData
 from .flexible.window import cheapest_window
 from .optimizer import Action
 
+
+def _finite(value: object) -> float:
+    """Coerce to a finite float; anything else is a validation error."""
+    result = vol.Coerce(float)(value)
+    if not isfinite(result):
+        raise vol.Invalid("Value must be finite")
+    return result
+
+
 ATTR_ENTRY_ID = "config_entry_id"
 
 BASE = {vol.Optional(ATTR_ENTRY_ID): cv.string}
@@ -25,7 +35,7 @@ OVERRIDE_SCHEMA = vol.Schema(
         **BASE,
         vol.Required("action"): vol.In([a.value for a in Action]),
         vol.Required("duration"): cv.positive_time_period,
-        vol.Optional("power"): vol.All(vol.Coerce(float), vol.Range(min=0)),
+        vol.Optional("power"): vol.All(_finite, vol.Range(min=0)),
     }
 )
 
@@ -34,7 +44,7 @@ WINDOW_SCHEMA = vol.Schema(
     {
         **BASE,
         vol.Required("duration"): cv.positive_time_period,
-        vol.Optional("power", default=1000): vol.All(vol.Coerce(float), vol.Range(min=1)),
+        vol.Optional("power", default=1000): vol.All(_finite, vol.Range(min=1)),
         vol.Optional("earliest"): cv.datetime,
         vol.Optional("latest_end"): cv.datetime,
         vol.Optional("contiguous", default=True): cv.boolean,
@@ -88,7 +98,10 @@ def async_setup_services(hass: HomeAssistant) -> None:
             await data.controller.async_apply()
 
     async def find_window(call: ServiceCall) -> ServiceResponse:
-        data = _entries(hass, call)[0]
+        entries = _entries(hass, call)
+        if len(entries) > 1 and call.data.get(ATTR_ENTRY_ID) is None:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="multiple_entries")
+        data = entries[0]
         plan = data.coordinator.data
         if plan is None or not plan.slots:
             raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_plan")

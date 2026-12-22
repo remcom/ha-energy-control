@@ -7,7 +7,7 @@ from typing import Final
 
 DOMAIN: Final = "energy_control"
 NAME: Final = "Energy Control"
-VERSION: Final = "0.1.0"
+VERSION: Final = "0.0.1-alpha.3"
 
 # --- Config entry keys -------------------------------------------------------
 # Prices

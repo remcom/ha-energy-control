@@ -1,1 +1,3 @@
-pytest-homeassistant-custom-component==0.13.375
+pytest-homeassistant==2026.11.2
+# Pinned by Home Assistant 2026.11.2; the test fixtures break on habluetooth 10.
+habluetooth==7.1.2

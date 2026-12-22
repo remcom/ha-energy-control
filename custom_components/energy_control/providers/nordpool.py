@@ -34,6 +34,7 @@ class NordPoolForecast:
         result = []
         for day in (today, today + timedelta(days=1)):
             if day not in self._cache and now >= self._retry.get(day, now):
+                publication = datetime.combine(today, datetime.min.time(), MARKET_TZ).replace(hour=13)
                 try:
                     response = await self.hass.services.async_call(
                         "nordpool",
@@ -53,8 +54,10 @@ class NordPoolForecast:
                         # Core action prices are raw spot; preserve that explicitly.
                         self._cache[day] = [PricePoint(p.start, p.minutes, p.price, p.price) for p in points]
                 except (HomeAssistantError, ValueError) as err:
-                    _LOGGER.debug("Nord Pool %s %s not available: %s", self.area, day, err)
-                publication = datetime.combine(today, datetime.min.time(), MARKET_TZ).replace(hour=13)
+                    if day == today or now >= publication:
+                        _LOGGER.warning("Nord Pool %s %s fetch failed: %s", self.area, day, err)
+                    else:
+                        _LOGGER.debug("Nord Pool %s %s not available yet: %s", self.area, day, err)
                 if day > today and now < publication:
                     self._retry[day] = publication
                 else:

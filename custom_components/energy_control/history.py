@@ -332,13 +332,22 @@ class History:
         rows = []
         for r in self.since(start):
             actual = r.get("actual_cost")
-            if actual is None:
+            scale = 1.0
+            if actual is not None:
+                # Keep observed-only cost apples-to-apples with planned/baseline on partial slots.
+                cov = r.get("coverage")
+                if cov is not None and 0 < cov < 1:
+                    scale = cov
+            else:
                 actual = r.get("extrapolated_cost")
+            planned = r.get("planned_cost")
+            if planned is not None:
+                planned = planned * scale
             baseline = None
             load, pv = r.get("actual_load_kw"), r.get("actual_pv_kw")
             imp, exp = r.get("import_price"), r.get("export_price")
             if load is not None and pv is not None and imp is not None:
-                net_kwh = (load - pv) * SLOT_MINUTES / 60
+                net_kwh = (load - pv) * (SLOT_MINUTES / 60) * scale
                 if net_kwh >= 0:
                     baseline = net_kwh * imp
                 elif exp is not None:
@@ -347,7 +356,7 @@ class History:
                 {
                     "start": r["start"],
                     "actual": _round(actual, 5),
-                    "planned": _round(r.get("planned_cost"), 5),
+                    "planned": _round(planned, 5),
                     "baseline": _round(baseline, 5),
                 }
             )
@@ -370,16 +379,22 @@ class History:
             for key, value in energy_flows(load, pv, battery).items():
                 acc[key] += value * SLOT_MINUTES / 60
         out = []
+        tz = dt_util.get_default_time_zone()
         for day, acc in sorted(result.items()):
             house = acc["pv_to_house"] + acc["battery_to_house"] + acc["grid_to_house"]
             pv = acc["pv_to_house"] + acc["pv_to_battery"] + acc["pv_to_grid"]
+            day_date = datetime.fromisoformat(day).date()
+            day_start = datetime.combine(day_date, datetime.min.time(), tz)
+            day_end = datetime.combine(day_date + timedelta(days=1), datetime.min.time(), tz)
+            day_seconds = (day_end.astimezone(dt_util.UTC) - day_start.astimezone(dt_util.UTC)).total_seconds()
+            quarters = max(1, round(day_seconds / (SLOT_MINUTES * 60)))
             out.append(
                 {
                     "day": day,
                     **{k: round(v, 2) for k, v in acc.items() if k not in ("quarters", "measured")},
                     "house_kwh": round(house, 2),
                     "pv_kwh": round(pv, 2),
-                    "coverage": round(acc["measured"] / 96, 3),
+                    "coverage": round(acc["measured"] / quarters, 3),
                     "self_sufficiency": round(1 - acc["grid_to_house"] / house, 3) if house > 0 else None,
                     "self_consumption": round(1 - acc["pv_to_grid"] / pv, 3) if pv > 0 else None,
                 }

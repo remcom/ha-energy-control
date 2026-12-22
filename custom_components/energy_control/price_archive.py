@@ -33,6 +33,7 @@ class PriceArchive:
         self.hass = hass
         self._store: Store[dict[str, Any]] = Store(hass, 1, f"{DOMAIN}.{entry_id}.price_archive")
         self.prices: dict[str, tuple[float, float | None]] = {}
+        self.price_kind: str | None = None  # "all_in" or "spot"
         self.weather: dict[str, tuple[float | None, float | None]] = {}
         self._wind: dict[datetime, float] = {}
         self.temperature: dict[datetime, float] = {}  # hourly outdoor forecast (°C)
@@ -43,21 +44,39 @@ class PriceArchive:
         """Load from disk."""
         data = await self._store.async_load() or {}
         self.prices = {k: (v[0], v[1]) for k, v in data.get("prices", {}).items()}
+        self.price_kind = data.get("price_kind")
         self.weather = {k: (v[0], v[1]) for k, v in data.get("weather", {}).items()}
 
     def _save(self) -> None:
         self._store.async_delay_save(
             lambda: {
+                "price_kind": self.price_kind,
                 "prices": {k: list(v) for k, v in self.prices.items()},
                 "weather": {k: list(v) for k, v in self.weather.items()},
             },
             60,
         )
 
+    def _ensure_kind(self, kind: str | None) -> bool:
+        """Reset archived prices if provenance is missing or switched between all-in and raw spot."""
+        if kind is None:
+            return False
+        if self.price_kind != kind:
+            if self.prices:
+                _LOGGER.info(
+                    "Price kind changed from %s to %s; resetting price archive",
+                    self.price_kind or "unknown",
+                    kind,
+                )
+                self.prices.clear()
+            self.price_kind = kind
+            return True
+        return False
+
     # --- prices ------------------------------------------------------------
-    def add_published(self, points: list[PricePoint], now: datetime) -> None:
+    def add_published(self, points: list[PricePoint], now: datetime, kind: str | None = None) -> None:
         """Archive published prices per quarter (hourly prices are split)."""
-        changed = False
+        changed = self._ensure_kind(kind)
         for point in points:
             if point.estimated:
                 continue
@@ -86,13 +105,16 @@ class PriceArchive:
         """Number of distinct days with archived prices."""
         return len({key[:10] for key in self.prices})
 
-    async def async_bootstrap(self, entity_id: str, now: datetime) -> None:
+    async def async_bootstrap(self, entity_id: str, now: datetime, kind: str | None = None) -> None:
         """Seed an empty archive from the price sensor's recorder history.
 
         The state of a price sensor is the current all-in price, so its
         history is exactly the training data. Runs once per start.
         """
+        changed = self._ensure_kind(kind)
         if self._bootstrapped or self.days() >= 3 or "recorder" not in self.hass.config.components:
+            if changed:
+                self._save()
             return
         self._bootstrapped = True
         from homeassistant.components.recorder import get_instance, history

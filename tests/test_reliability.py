@@ -4,6 +4,7 @@ from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import voluptuous as vol
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
@@ -12,6 +13,8 @@ from custom_components.energy_control.const import DOMAIN, Mode
 from custom_components.energy_control.control.victron import VictronController
 from custom_components.energy_control.coordinator import Override
 from custom_components.energy_control.optimizer import Action
+from custom_components.energy_control.services import OVERRIDE_SCHEMA
+from custom_components.energy_control.websocket import _valid_history_hours
 
 from .common import CHARGE, DESS, DISCHARGE, FEED_IN, SETPOINT, SOC, accept, written
 
@@ -222,3 +225,59 @@ async def test_export_transition_repair_and_unknown_export_override(hass, entry,
     assert c.data.export_prices_complete
     assert ir.async_get(hass).async_get_issue(DOMAIN, f"export_price_{entry.entry_id}") is None
     assert entry.runtime_data.controller.desired.action == Action.DISCHARGE_GRID
+
+
+async def test_missing_dess_acknowledgement_is_reported(hass, entry, setup, freezer):
+    """A DESS that never confirms "off" raises a Repairs issue after a few minutes."""
+    calls, _ = setup
+    controller = entry.runtime_data.controller
+    entry.runtime_data.coordinator.settings["mode"] = Mode.FORCE_CHARGE
+
+    def issue():
+        return ir.async_get(hass).async_get_issue(DOMAIN, "control_failed")
+
+    with patch.object(controller, "_select", AsyncMock()):  # accepted, but never acknowledged
+        await controller.async_apply()
+        assert controller.status == "waiting_for_dess"
+        assert issue() is None
+        freezer.tick(timedelta(minutes=4))
+        await controller.async_apply()
+        assert issue() is None
+        freezer.tick(timedelta(minutes=1))
+        await controller.async_apply()
+        assert controller.status == "waiting_for_dess"
+        assert issue() is not None
+        assert not calls  # still no ESS command without the handoff
+
+    set_value(hass, DESS, "off")
+    set_value(hass, SOC, 50)
+    await controller.async_apply()
+    assert controller.controlling
+    assert issue() is None
+
+
+async def test_restore_issue_shows_values_in_entity_units(hass, entry, setup):
+    """Users restore these values by hand: they must be in the entity's own unit."""
+    controller = entry.runtime_data.controller
+    number = {"kind": "number", "pv_unit": None, "pv_max_w": None}
+    controller.pending_restores = {
+        "number.charge": {**number, "value": 5000.0, "unit": "kW"},
+        "number.pv": {**number, "value": 4000.0, "unit": "%", "pv_unit": "percent", "pv_max_w": 5000, "raw": 80.0},
+        "number.pv_old": {**number, "value": 4000.0, "unit": "%", "pv_unit": "percent", "pv_max_w": 5000},
+        "number.setpoint": {**number, "value": 50.0, "unit": "W"},
+        "select.dess": {**number, "kind": "select", "value": "auto_vrm", "unit": None},
+    }
+    controller._restore_issue()
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, f"pending_restores_{entry.entry_id}")
+    assert issue.translation_placeholders == {
+        "restores": "number.charge=5.0 kW, number.pv=80.0 %, number.pv_old=80.0 %, "
+        "number.setpoint=50.0 W, select.dess=auto_vrm"
+    }
+
+
+@pytest.mark.parametrize("value", [None, [1], "abc", float("nan"), float("inf"), -1])
+def test_invalid_numbers_are_validation_errors(value):
+    with pytest.raises(vol.Invalid):
+        OVERRIDE_SCHEMA({"action": "hold", "duration": "00:15:00", "power": value})
+    with pytest.raises(vol.Invalid):
+        _valid_history_hours(value)

@@ -50,16 +50,17 @@ from ..const import (
     CONTROL_INTERVAL_S,
     CONTROL_MODES,
     DOMAIN,
+    PV_UNIT_PERCENT,
     SET_CURTAIL_NEGATIVE,
     SET_MAX_SOC,
     SET_MIN_SOC,
     STALE_PLAN_MINUTES,
     Mode,
 )
-from ..coordinator import EnergyControlCoordinator, state_float
+from ..coordinator import EnergyControlCoordinator
 from ..history import History
 from ..optimizer import Action, SlotPlan
-from ..providers.telemetry import report_error, soc_reading
+from ..providers.telemetry import report_error, soc_reading, state_float
 from ..providers.util import to_float
 from .base import Desired, Limits, Originals, desired_for
 from .pv_limiter import curtail_limit_w, from_entity_value, to_entity_value
@@ -74,9 +75,15 @@ WRITE_TOLERANCE_W = 5.0
 PV_LIMIT_HYSTERESIS_W = 40.0
 REPLAN_SOC_DEVIATION = 5.0  # % points
 REPLAN_MIN_INTERVAL_S = 60  # minimum plan age before a drift-triggered replan
+DESS_ACK_TIMEOUT = timedelta(minutes=5)  # initial takeover: report a missing DESS off acknowledgement
 STORE_DISPATCHED = "_ess_dispatched"
 STORE_UNITS = "_units"
 STORE_CURTAILING = "_curtailing"  # extra key in the originals store
+STORE_PV_META = "_pv_original_meta"
+
+
+class _DessAckPending(HomeAssistantError):
+    """Raised while waiting for an asynchronous DESS off acknowledgement."""
 
 # Actuators that must report a value before we take over, so their original
 # setting can be saved and restored. The PV limiter is excluded: many PV
@@ -113,6 +120,7 @@ class VictronController:
         self._restore_store: Store[dict[str, Any]] = Store(hass, 1, f"{DOMAIN}.{entry_id}.pending_restores")
         self.pending_restores: dict[str, Any] = {}
         self._original_units: dict[str, str | None] = {}
+        self._pv_original_meta: dict[str, Any] | None = None
         self._restore_attempt: datetime | None = None
         self._unsubs: list[Callable[[], None]] = []
         self._unsub_stop: Callable[[], None] | None = None
@@ -133,6 +141,7 @@ class VictronController:
         # actuator states lag behind the writes.
         self.reload_config: dict[str, Any] | None = None
         self._dess_attempt: datetime | None = None
+        self._dess_wait_since: datetime | None = None
         self._guard_replan: datetime | None = None
 
     # --- lifecycle ---------------------------------------------------------
@@ -156,6 +165,7 @@ class VictronController:
             stored = dict(stored)
             self.curtailing = bool(stored.pop(STORE_CURTAILING, False))
             self._original_units = stored.pop(STORE_UNITS, {})
+            self._pv_original_meta = stored.pop(STORE_PV_META, None)
             self._ess_dispatched = stored.pop(STORE_DISPATCHED, True)
             self._originals = stored
             self.active = True
@@ -205,17 +215,17 @@ class VictronController:
                     errors.append(f"{self.config.get(key)}={originals[key]}: {err}")
                     await self._queue_restore(key, originals[key])
                 originals.pop(key)
-        pv_keys = {CONF_PV_LIMIT_ENTITY, CONF_PV_LIMIT_UNIT, CONF_PV_LIMIT_MAX_W}
-        if changed & pv_keys and self.config.get(CONF_PV_LIMIT_ENTITY):
+        if CONF_PV_LIMIT_ENTITY in changed and self.config.get(CONF_PV_LIMIT_ENTITY):
             if CONF_PV_LIMIT_ENTITY in originals or self.curtailing:
                 pv_original = originals.get(CONF_PV_LIMIT_ENTITY, self.config[CONF_PV_LIMIT_MAX_W])
                 await self._queue_restore(CONF_PV_LIMIT_ENTITY, pv_original)
                 try:
-                    await self._write_pv_limit(float(pv_original), force=True)
+                    await self._restore_pv_limit(float(pv_original))
                 except HomeAssistantError as err:
                     errors.append(f"{self.config[CONF_PV_LIMIT_ENTITY]}={pv_original}: {err}")
                     await self._queue_restore(CONF_PV_LIMIT_ENTITY, pv_original)
             originals.pop(CONF_PV_LIMIT_ENTITY, None)
+            self._pv_original_meta = None
             self.curtailing = False
         dess = self.config.get(CONF_DESS_MODE_ENTITY)
         if CONF_DESS_MODE_ENTITY in changed and CONF_DESS_MODE_ENTITY in originals:
@@ -290,15 +300,15 @@ class VictronController:
             now,
             mode=str(self.coordinator.mode),
             planned=planned,
-            grid_w=self._power(CONF_GRID_POWER_ENTITY),
-            battery_w=self._power(CONF_BATTERY_POWER_ENTITY),
+            grid_w=self._power(CONF_GRID_POWER_ENTITY, now),
+            battery_w=self._power(CONF_BATTERY_POWER_ENTITY, now),
             soc_pct=soc,
             curtailing=self.curtailing,
-            load_w=self._load_power(),
-            pv_w=self._pv_production(),
-            hp_w=self._power(CONF_HP_POWER_ENTITY),
-            import_kwh=self._energy(CONF_IMPORT_ENERGY_ENTITY),
-            export_kwh=self._energy(CONF_EXPORT_ENERGY_ENTITY),
+            load_w=self._load_power(now),
+            pv_w=self._pv_production(now),
+            hp_w=self._power(CONF_HP_POWER_ENTITY, now),
+            import_kwh=self._energy(CONF_IMPORT_ENERGY_ENTITY, now),
+            export_kwh=self._energy(CONF_EXPORT_ENERGY_ENTITY, now),
             meters_configured=bool(
                 self.config.get(CONF_IMPORT_ENERGY_ENTITY) and self.config.get(CONF_EXPORT_ENERGY_ENTITY)
             ),
@@ -318,26 +328,26 @@ class VictronController:
             if abs(soc - expected) > REPLAN_SOC_DEVIATION:
                 self.hass.async_create_task(self.coordinator.async_request_refresh())
 
-    def _energy(self, key: str) -> float | None:
+    def _energy(self, key: str, now: datetime | None = None) -> float | None:
         entity_id = self.config.get(key)
         state = self.hass.states.get(entity_id) if entity_id else None
         value = state_float(self.hass, entity_id)
-        if state is None or value is None or value < 0 or report_error(state):
+        if state is None or value is None or value < 0 or report_error(state, now):
             return None
         unit = state.attributes.get("unit_of_measurement")
         return value if unit == "kWh" else value / 1000 if unit == "Wh" else None
 
-    def _power(self, key: str) -> float | None:
+    def _power(self, key: str, now: datetime | None = None) -> float | None:
         entity_id = self.config.get(key)
         state = self.hass.states.get(entity_id) if entity_id else None
-        if state is None or state.attributes.get("unit_of_measurement") not in ("W", "kW") or report_error(state):
+        if state is None or state.attributes.get("unit_of_measurement") not in ("W", "kW") or report_error(state, now):
             return None
         return state_float(self.hass, entity_id)
 
-    def _load_power(self) -> float | None:
-        return self._power(CONF_LOAD_ENTITY)
+    def _load_power(self, now: datetime | None = None) -> float | None:
+        return self._power(CONF_LOAD_ENTITY, now)
 
-    def _pv_production(self) -> float | None:
+    def _pv_production(self, now: datetime | None = None) -> float | None:
         """Total PV power (W): the sum of all production sensors.
 
         Falls back to the curtailable inverter's sensor. A partial sum would
@@ -345,13 +355,13 @@ class VictronController:
         """
         entities = self.config.get(CONF_PV_PRODUCTION_ENTITIES) or []
         if not entities:
-            return self._power(CONF_PV_POWER_ENTITY)
+            return self._power(CONF_PV_POWER_ENTITY, now)
         total = 0.0
         for entity_id in entities:
             state = self.hass.states.get(entity_id)
             value = state_float(self.hass, entity_id)
             unit = state.attributes.get("unit_of_measurement") if state else None
-            if state is None or value is None or unit not in ("W", "kW") or report_error(state):
+            if state is None or value is None or unit not in ("W", "kW") or report_error(state, now):
                 return None
             total += value  # state_float already converts kW to W
         return total
@@ -453,7 +463,11 @@ class VictronController:
         limits = self._limits()
         if slot is not None:
             battery_kw, grid_kw = slot.battery_kw, slot.grid_kw
-            curtail = slot.curtail_kw > 1e-3 and (slot.export_price < 0 or slot.import_price < 0)
+            neg_price = slot.export_price < 0 or slot.import_price < 0
+            export_capped = slot.grid_kw <= -limits.max_export / 1000 + 1e-3
+            curtail_neg = neg_price and bool(self.coordinator.settings.get(SET_CURTAIL_NEGATIVE, True))
+            curtail = slot.curtail_kw > 1e-3 and (curtail_neg or export_capped)
+            export_limit_w = max(0.0, limits.max_export) if curtail and not curtail_neg and export_capped else 0.0
         else:
             power = override.power_w if override and override.power_w else None
             battery_kw = (power or limits.max_charge) / 1000 if action == Action.CHARGE_GRID else 0.0
@@ -462,9 +476,9 @@ class VictronController:
                 # expects battery-side (DC) power.
                 battery_kw = -(power / limits.discharge_efficiency if power else limits.max_discharge) / 1000
             grid_kw = 0.0
+            curtail_neg = False
             curtail = False
-        if not self.coordinator.settings.get(SET_CURTAIL_NEGATIVE, True):
-            curtail = False
+            export_limit_w = 0.0
 
         try:
             self._validate_capabilities()
@@ -474,6 +488,7 @@ class VictronController:
                 self._notify()
                 return
             await self._set_dess_off()
+            self._dess_wait_since = None
             desired = desired_for(
                 action,
                 battery_kw=battery_kw,
@@ -481,15 +496,25 @@ class VictronController:
                 curtail=curtail,
                 originals=self._originals_obj(),
                 limits=limits,
+                export_limit_w=export_limit_w,
             )
             soc, _error = soc_reading(self.hass, self.config.get(CONF_SOC_ENTITY), now)
             minimum = float(self.coordinator.settings[SET_MIN_SOC])
             maximum = float(self.coordinator.settings[SET_MAX_SOC])
-            # Block the prohibited direction even in ordinary self consumption.
+            # Block only the prohibited direction even in ordinary self consumption.
+            # When at max SoC (without also being at min SoC), keep discharge available
+            # so the battery can still cover the house load.
+            discharge_limit = (
+                0.0
+                if soc is None or soc <= minimum
+                else self._originals_obj().discharge_limit
+                if status == "max_soc_reached"
+                else desired.discharge_limit
+            )
             desired = replace(
                 desired,
                 charge_limit=0.0 if soc is None or soc >= maximum else desired.charge_limit,
-                discharge_limit=0.0 if soc is None or soc <= minimum else desired.discharge_limit,
+                discharge_limit=discharge_limit,
                 feed_in_limit=min(desired.feed_in_limit, limits.max_export)
                 if desired.feed_in_limit >= 0
                 else limits.max_export,
@@ -519,11 +544,36 @@ class VictronController:
                 # (offline since a reload added it): it could not be restored.
                 if key in originals:
                     await self._write_number(key, value)
-            await self._apply_pv_limit(desired, slot)
+            await self._apply_pv_limit(desired, slot, now, price_curtail=curtail_neg)
             self.desired = desired
             self.status = status
             self.last_error = None
             ir.async_delete_issue(self.hass, DOMAIN, "control_failed")
+        except _DessAckPending as err:
+            if not self._ess_dispatched:
+                # Initial takeover awaiting async MQTT/Modbus ack is not a fault.
+                self.status = "waiting_for_dess"
+                self.desired = None
+                self.last_error = str(err)
+                self._dess_wait_since = self._dess_wait_since or now
+                if now - self._dess_wait_since >= DESS_ACK_TIMEOUT:
+                    self._control_failed_issue(self.last_error)
+                self._notify()
+                return
+            # DESS was re-enabled after we dispatched commands: treat as error and neutralize.
+            self.status = "error"
+            for key, value in (
+                (CONF_CHARGE_LIMIT_ENTITY, 0.0),
+                (CONF_DISCHARGE_LIMIT_ENTITY, 0.0),
+                (CONF_SETPOINT_ENTITY, limits.idle_setpoint),
+            ):
+                if key in (self._originals or {}):
+                    with suppress(HomeAssistantError):
+                        await self._write_number(key, value)
+            self.desired = None
+            self.last_error = str(err)
+            _LOGGER.warning("Energy Control could not apply %s: %s", action, err)
+            self._control_failed_issue(str(err))
         except HomeAssistantError as err:
             self.status = "error"
             if self._ess_dispatched:
@@ -540,16 +590,19 @@ class VictronController:
             self.desired = None
             self.last_error = str(err)
             _LOGGER.warning("Energy Control could not apply %s: %s", action, err)
-            ir.async_create_issue(
-                self.hass,
-                DOMAIN,
-                "control_failed",
-                is_fixable=False,
-                severity=ir.IssueSeverity.WARNING,
-                translation_key="control_failed",
-                translation_placeholders={"error": str(err)},
-            )
+            self._control_failed_issue(str(err))
         self._notify()
+
+    def _control_failed_issue(self, error: str) -> None:
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            "control_failed",
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="control_failed",
+            translation_placeholders={"error": error},
+        )
 
     def _validate_capabilities(self) -> None:
         """All ESS actions need directional limits and a feed-in cap.
@@ -598,11 +651,36 @@ class VictronController:
                 missing.append(dess)
         return missing
 
-    def _pv_limit_original(self) -> float | None:
-        pv_value = state_float(self.hass, self.config.get(CONF_PV_LIMIT_ENTITY))
-        if pv_value is None:
+    def _capture_pv_limit(self) -> tuple[float, dict[str, Any]] | None:
+        """Current PV limiter value in W plus native metadata for exact restore."""
+        entity_id = self.config.get(CONF_PV_LIMIT_ENTITY)
+        state = self.hass.states.get(entity_id) if entity_id else None
+        raw = to_float(state.state) if state is not None else None
+        if state is None or raw is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN, ""):
             return None
-        return from_entity_value(pv_value, self.config[CONF_PV_LIMIT_UNIT], float(self.config[CONF_PV_LIMIT_MAX_W]))
+        unit = self.config[CONF_PV_LIMIT_UNIT]
+        max_w = float(self.config[CONF_PV_LIMIT_MAX_W])
+        attr_unit = state.attributes.get("unit_of_measurement")
+        if unit != PV_UNIT_PERCENT and attr_unit == "kW":
+            value_w = raw * 1000.0
+        else:
+            value_w = from_entity_value(raw, unit, max_w)
+        meta = {
+            "entity_id": entity_id,
+            "raw": raw,
+            "unit": unit,
+            "max_w": max_w,
+            "attr_unit": attr_unit,
+        }
+        return value_w, meta
+
+    def _pv_limit_reading_w(self) -> float | None:
+        """Current PV limiter value converted to W (handles W, kW, and %)."""
+        captured = self._capture_pv_limit()
+        return captured[0] if captured is not None else None
+
+    def _pv_limit_original(self) -> float | None:
+        return self._pv_limit_reading_w()
 
     async def _async_save_store(self) -> None:
         if self._originals is not None:
@@ -611,14 +689,15 @@ class VictronController:
                 state = self.hass.states.get(entity_id) if entity_id else None
                 if state is not None and key in self._originals and entity_id not in self._original_units:
                     self._original_units[entity_id] = state.attributes.get("unit_of_measurement")
-            await self._store.async_save(
-                {
-                    **self._originals,
-                    STORE_CURTAILING: self.curtailing,
-                    STORE_UNITS: self._original_units,
-                    STORE_DISPATCHED: self._ess_dispatched,
-                }
-            )
+            payload: dict[str, Any] = {
+                **self._originals,
+                STORE_CURTAILING: self.curtailing,
+                STORE_UNITS: self._original_units,
+                STORE_DISPATCHED: self._ess_dispatched,
+            }
+            if self._pv_original_meta is not None:
+                payload[STORE_PV_META] = self._pv_original_meta
+            await self._store.async_save(payload)
 
     async def _async_take_over(self) -> bool:
         """Save the original settings and take control. False while not possible yet."""
@@ -636,8 +715,9 @@ class VictronController:
             value = state_float(self.hass, self.config.get(key))
             if value is not None:
                 originals[key] = value
-        if (pv_original := self._pv_limit_original()) is not None:
-            originals[CONF_PV_LIMIT_ENTITY] = pv_original
+        self._pv_original_meta = None
+        if (pv_captured := self._capture_pv_limit()) is not None:
+            originals[CONF_PV_LIMIT_ENTITY], self._pv_original_meta = pv_captured
         dess = self.config.get(CONF_DESS_MODE_ENTITY)
         if dess and (state := self.hass.states.get(dess)) is not None:
             originals[CONF_DESS_MODE_ENTITY] = state.state
@@ -665,9 +745,9 @@ class VictronController:
             self.config.get(CONF_PV_LIMIT_ENTITY)
             and CONF_PV_LIMIT_ENTITY not in originals
             and not self.curtailing
-            and (pv_original := self._pv_limit_original()) is not None
+            and (pv_captured := self._capture_pv_limit()) is not None
         ):
-            captured[CONF_PV_LIMIT_ENTITY] = pv_original
+            captured[CONF_PV_LIMIT_ENTITY], self._pv_original_meta = pv_captured
         dess = self.config.get(CONF_DESS_MODE_ENTITY)
         if (
             dess
@@ -702,7 +782,7 @@ class VictronController:
         if self.config.get(CONF_PV_LIMIT_ENTITY) and (CONF_PV_LIMIT_ENTITY in originals or self.curtailing):
             pv_original = originals.get(CONF_PV_LIMIT_ENTITY, self.config[CONF_PV_LIMIT_MAX_W])
             try:
-                await self._write_pv_limit(float(pv_original), force=True)
+                await self._restore_pv_limit(float(pv_original))
             except HomeAssistantError as err:
                 errors.append(str(err))
         dess = self.config.get(CONF_DESS_MODE_ENTITY)
@@ -716,15 +796,7 @@ class VictronController:
             _LOGGER.error("Energy Control could not restore all original ESS settings: %s", "; ".join(errors))
             self.status = "restore_failed"
             self.last_error = "; ".join(errors)
-            ir.async_create_issue(
-                self.hass,
-                DOMAIN,
-                "control_failed",
-                is_fixable=False,
-                severity=ir.IssueSeverity.WARNING,
-                translation_key="control_failed",
-                translation_placeholders={"error": self.last_error},
-            )
+            self._control_failed_issue(self.last_error)
             return
         self.active = False
         self._ess_dispatched = False
@@ -733,27 +805,68 @@ class VictronController:
         self.last_error = None
         ir.async_delete_issue(self.hass, DOMAIN, "control_failed")
         self._originals = None
+        self._pv_original_meta = None
+        self._dess_wait_since = None
         await self._store.async_remove()
         _LOGGER.info("Energy Control released ESS control")
 
     async def _queue_restore(self, key: str, value: Any) -> None:
         entity_id = self.config[key]
         state = self.hass.states.get(entity_id)
+        pv_meta = (
+            self._pv_original_meta
+            if key == CONF_PV_LIMIT_ENTITY
+            and self._pv_original_meta is not None
+            and self._pv_original_meta.get("entity_id", entity_id) == entity_id
+            else None
+        )
         self.pending_restores[entity_id] = {
             "value": value,
             "kind": "select" if key == CONF_DESS_MODE_ENTITY else "number",
-            "unit": self._original_units.get(entity_id, state.attributes.get("unit_of_measurement") if state else None),
-            "pv_unit": self.config[CONF_PV_LIMIT_UNIT] if key == CONF_PV_LIMIT_ENTITY else None,
-            "pv_max_w": self.config[CONF_PV_LIMIT_MAX_W] if key == CONF_PV_LIMIT_ENTITY else None,
+            "unit": (
+                pv_meta["attr_unit"]
+                if pv_meta is not None
+                else self._original_units.get(entity_id, state.attributes.get("unit_of_measurement") if state else None)
+            ),
+            "pv_unit": (
+                pv_meta["unit"]
+                if pv_meta is not None
+                else (self.config[CONF_PV_LIMIT_UNIT] if key == CONF_PV_LIMIT_ENTITY else None)
+            ),
+            "pv_max_w": (
+                pv_meta["max_w"]
+                if pv_meta is not None
+                else (self.config[CONF_PV_LIMIT_MAX_W] if key == CONF_PV_LIMIT_ENTITY else None)
+            ),
+            **({"raw": pv_meta["raw"]} if pv_meta is not None else {}),
         }
         await self._restore_store.async_save(self.pending_restores)
         self._restore_issue()
+
+    @staticmethod
+    def _native_restore_value(restore: dict[str, Any]) -> Any:
+        """Value to restore in the entity's own unit (numbers are stored in W)."""
+        value = restore["value"]
+        if restore["kind"] == "select":
+            return value
+        if restore.get("raw") is not None:
+            return restore["raw"]
+        if restore["pv_unit"]:
+            value = to_entity_value(value, restore["pv_unit"], restore["pv_max_w"])
+        if restore["unit"] == "kW" and restore["pv_unit"] != PV_UNIT_PERCENT:
+            value /= 1000
+        return value
 
     def _restore_issue(self) -> None:
         issue_id = f"pending_restores_{self.coordinator.config_entry.entry_id}"
         if not self.pending_restores:
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
             return
+        parts = []
+        for entity_id, restore in self.pending_restores.items():
+            unit = f" {restore['unit']}" if restore.get("unit") else ""
+            parts.append(f"{entity_id}={self._native_restore_value(restore)}{unit}")
+        summary = ", ".join(parts)
         ir.async_create_issue(
             self.hass,
             DOMAIN,
@@ -761,7 +874,7 @@ class VictronController:
             is_fixable=False,
             severity=ir.IssueSeverity.WARNING,
             translation_key="pending_restores",
-            translation_placeholders={"restores": str(self.pending_restores)},
+            translation_placeholders={"restores": summary},
         )
 
     async def _retry_restores(self) -> None:
@@ -774,19 +887,17 @@ class VictronController:
                 state = self.hass.states.get(entity_id)
                 if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
                     continue
-                value = restore["value"]
+                value = self._native_restore_value(restore)
                 if restore["kind"] == "select":
                     if state.state != value:
                         await self._select(entity_id, value)
                         continue  # require readback before clearing persistent recovery
                 else:
-                    if restore["pv_unit"]:
-                        value = to_entity_value(value, restore["pv_unit"], restore["pv_max_w"])
-                    elif restore["unit"] == "kW":
-                        value /= 1000
                     if state.attributes.get("unit_of_measurement") != restore["unit"]:
                         continue  # changed units require human reconciliation
-                    if to_float(state.state) is None or abs(float(state.state) - value) > 1e-6:
+                    current = to_float(state.state)
+                    tol = 0.01 if restore["unit"] == "kW" else 0.1 if restore["pv_unit"] == PV_UNIT_PERCENT else 0.5
+                    if current is None or abs(current - value) > tol:
                         await self.hass.services.async_call(
                             "number", "set_value", {"entity_id": entity_id, "value": value}, blocking=True
                         )
@@ -822,7 +933,7 @@ class VictronController:
         # waiting for it: the next tick checks readback, retrying at most /30s.
         readback = self.hass.states.get(dess)
         if readback is None or readback.state != target:
-            raise HomeAssistantError(f"Waiting for DESS off acknowledgement: {dess}")
+            raise _DessAckPending(f"Waiting for DESS off acknowledgement: {dess}")
 
     async def _select(self, entity_id: str, option: str) -> None:
         state = self.hass.states.get(entity_id)
@@ -854,24 +965,32 @@ class VictronController:
             "number", "set_value", {"entity_id": entity_id, "value": value}, blocking=True
         )
 
-    async def _apply_pv_limit(self, desired: Desired, slot: SlotPlan | None) -> None:
+    async def _apply_pv_limit(
+        self,
+        desired: Desired,
+        slot: SlotPlan | None,
+        now: datetime | None = None,
+        *,
+        price_curtail: bool = False,
+    ) -> None:
         if not self.config.get(CONF_PV_LIMIT_ENTITY):
             # Without a PV limiter only the feed-in limit can curtail.
             self.curtailing = desired.curtail and bool(self.config.get(CONF_FEED_IN_LIMIT_ENTITY))
             return
         max_w = float(self.config[CONF_PV_LIMIT_MAX_W])
         if desired.curtail:
-            if slot is not None and slot.import_price < 0:
+            if price_curtail and slot is not None and slot.import_price < 0:
                 limit = 0.0  # importing is paid: produce nothing
             else:
                 fallback = 0.0
                 if slot is not None:
-                    fallback = (slot.load_kw + max(slot.battery_kw, 0.0)) * 1000
+                    fallback = (slot.load_kw + max(slot.battery_kw, 0.0)) * 1000 + desired.export_limit_w
                 limit = curtail_limit_w(
                     max_w=max_w,
-                    pv_power_w=state_float(self.hass, self.config.get(CONF_PV_POWER_ENTITY)),
-                    grid_power_w=state_float(self.hass, self.config.get(CONF_GRID_POWER_ENTITY)),
+                    pv_power_w=self._power(CONF_PV_POWER_ENTITY, now),
+                    grid_power_w=self._power(CONF_GRID_POWER_ENTITY, now),
                     fallback_w=fallback,
+                    export_limit_w=desired.export_limit_w,
                 )
             await self._write_pv_limit(limit)
             if not self.curtailing:
@@ -879,23 +998,48 @@ class VictronController:
                 await self._async_save_store()
         elif self.curtailing:
             original = self._originals_obj().pv_limit_w
-            await self._write_pv_limit(original if original is not None else max_w, force=True)
+            await self._restore_pv_limit(original if original is not None else max_w)
             self.curtailing = False
             await self._async_save_store()
+
+    async def _restore_pv_limit(self, pv_original_w: float) -> None:
+        """Restore the PV limiter using its original native value when compatible."""
+        entity_id = self.config[CONF_PV_LIMIT_ENTITY]
+        meta = self._pv_original_meta
+        state = self.hass.states.get(entity_id)
+        if (
+            meta is not None
+            and meta.get("entity_id", entity_id) == entity_id
+            and state is not None
+            and state.attributes.get("unit_of_measurement") == meta.get("attr_unit")
+        ):
+            await self._write_pv_limit_raw(float(meta["raw"]))
+            return
+        await self._write_pv_limit(float(pv_original_w), force=True)
+
+    async def _write_pv_limit_raw(self, value: float) -> None:
+        entity_id = self.config[CONF_PV_LIMIT_ENTITY]
+        state = self.hass.states.get(entity_id)
+        current_raw = to_float(state.state) if state is not None else None
+        if current_raw is not None and abs(current_raw - value) < 1e-6:
+            return
+        await self.hass.services.async_call(
+            "number", "set_value", {"entity_id": entity_id, "value": value}, blocking=True
+        )
 
     async def _write_pv_limit(self, limit_w: float, force: bool = False) -> None:
         entity_id = self.config[CONF_PV_LIMIT_ENTITY]
         unit = self.config[CONF_PV_LIMIT_UNIT]
         max_w = float(self.config[CONF_PV_LIMIT_MAX_W])
-        current = state_float(self.hass, entity_id)
-        if (
-            current is not None
-            and not force
-            and abs(from_entity_value(current, unit, max_w) - limit_w) < PV_LIMIT_HYSTERESIS_W
-        ):
+        state = self.hass.states.get(entity_id)
+        current_raw = to_float(state.state) if state is not None else None
+        current_w = self._pv_limit_reading_w()
+        if current_w is not None and not force and abs(current_w - limit_w) < PV_LIMIT_HYSTERESIS_W:
             return
         value = to_entity_value(limit_w, unit, max_w)
-        if current is not None and abs(current - value) < 1e-6:
+        if unit != PV_UNIT_PERCENT and state is not None and state.attributes.get("unit_of_measurement") == "kW":
+            value = round(limit_w / 1000.0, 3)
+        if current_raw is not None and abs(current_raw - value) < 1e-6:
             return
         await self.hass.services.async_call(
             "number", "set_value", {"entity_id": entity_id, "value": value}, blocking=True

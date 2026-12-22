@@ -59,7 +59,7 @@ def build_load_profile(
 
 
 def trimmed_mean(samples: list[float], fraction: float = 0.1) -> float:
-    """Mean without the top and bottom `fraction` (only with 5+ samples)."""
+    """Mean without the top and bottom `fraction` (active once int(n * fraction) >= 1, i.e. 10+ samples at 10 %)."""
     ordered = sorted(samples)
     cut = int(len(ordered) * fraction) if len(ordered) >= 5 else 0
     kept = ordered[cut : len(ordered) - cut] or ordered

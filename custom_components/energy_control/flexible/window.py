@@ -100,6 +100,8 @@ def cheapest_window(
         chosen.append((start, start + take, slot))
         remaining -= take
     chosen.sort(key=lambda c: c[0])
+    if not chosen:
+        return None
     cost = sum(marginal_cost(s, power_kw * (b - a).total_seconds() / 3600) for a, b, s in chosen)
     runs: list[tuple[datetime, datetime]] = []
     for a, b, _ in chosen:

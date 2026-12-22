@@ -5,7 +5,7 @@ from __future__ import annotations
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.energy_control.const import CONF_PRICE_ENTITY, CONF_PV_LIMIT_ENTITY, CONF_SOC_ENTITY, DOMAIN
 

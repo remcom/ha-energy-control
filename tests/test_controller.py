@@ -13,14 +13,22 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import async_fire_time_changed, async_mock_service
+from pytest_homeassistant.common import async_fire_time_changed, async_mock_service
 
 from custom_components.energy_control.config_flow import victron_suggestions
 from custom_components.energy_control.const import (
+    CONF_GRID_POWER_ENTITY,
     CONF_LOAD_ENTITY,
+    CONF_MAX_EXPORT_W,
     CONF_PV_LIMIT_ENTITY,
+    CONF_PV_LIMIT_MAX_W,
+    CONF_PV_LIMIT_UNIT,
+    CONF_PV_POWER_ENTITY,
     CONF_SETPOINT_ENTITY,
     DOMAIN,
+    PV_UNIT_PERCENT,
+    SET_CURTAIL_NEGATIVE,
+    Mode,
 )
 from custom_components.energy_control.history import History
 from custom_components.energy_control.optimizer import Action, SlotPlan
@@ -30,6 +38,7 @@ from .common import (
     CHARGE,
     DESS,
     DISCHARGE,
+    FEED_IN,
     PV_LIMIT,
     SETPOINT,
     accept,
@@ -644,6 +653,176 @@ async def test_plan_includes_heat_pump_and_ev(hass: HomeAssistant, entry, setup)
     assert len(charging) in (3, 4)
     assert sum(s.ev_kw * s.hours for s in charging) >= 3.0 - 1e-6
     assert {s.start for s in charging} == coordinator.flex.ev_slots
+
+
+async def test_flexible_loads_trigger_mid_quarter_and_convert_kw(hass: HomeAssistant, entry, setup, freezer) -> None:
+    """Mid-quarter slot starts (e.g. :05:03) still activate HP/EV, and kW EV power scales to W."""
+    from custom_components.energy_control.flexible.heatpump import HpMode
+    from custom_components.energy_control.providers.slots import floor_slot
+
+    coordinator = entry.runtime_data.coordinator
+    coordinator.config.update(
+        {
+            "hp_control_entity": HP_SELECT,
+            "outdoor_temp_entity": "sensor.outdoor",
+            "ev_switch_entity": "switch.charger",
+            "ev_power_entity": "sensor.ev_power",
+            "ev_power_w": 4000,
+            "hp_comfort": False,
+        }
+    )
+    _set(hass, HP_SELECT, "Normal mode", options=HP_OPTIONS)
+    _set(hass, "sensor.outdoor", "10", unit_of_measurement="°C")
+    _set(hass, "switch.charger", "off")
+    _set(hass, "sensor.ev_power", "4.0", unit_of_measurement="kW")
+    await coordinator.async_set_setting("mode", "auto")
+    await coordinator.async_set_setting("hp_control", True)
+    await coordinator.async_set_setting("ev_energy", 2.0)
+
+    mid = floor_slot(dt_util.utcnow()) + timedelta(minutes=5, seconds=3)
+    freezer.move_to(mid)
+    flex = coordinator.flex
+    flex.hp_modes = {mid: HpMode.BLOCK}
+    flex.ev_slots = {mid}
+    await flex.async_apply(mid)
+    assert flex.hp_status == "blocked"
+    assert flex.ev_status == "charging"
+    assert hass.states.get("switch.charger").state == "on"
+    # Second tick 90s later: 4 kW * 90/3600 = 0.10 kWh deducted (not 0.0001 kWh).
+    freezer.move_to(mid + timedelta(seconds=90))
+    await flex.async_apply(mid + timedelta(seconds=90))
+    assert coordinator.settings["ev_energy"] == pytest.approx(1.9, abs=0.01)
+
+
+async def test_positive_price_curtailment_keeps_export_cap(hass: HomeAssistant, entry, setup) -> None:
+    """Positive-price export curtailment keeps the permitted export cap on both actuators."""
+    number_calls, _ = setup
+    coordinator = entry.runtime_data.coordinator
+    controller = entry.runtime_data.controller
+    coordinator.config.update(
+        {
+            CONF_MAX_EXPORT_W: 2000,
+            CONF_PV_LIMIT_MAX_W: 5000,
+            CONF_PV_POWER_ENTITY: "sensor.pv_live",
+            CONF_GRID_POWER_ENTITY: "sensor.grid_live",
+        }
+    )
+    _set(hass, "sensor.pv_live", "3500", unit_of_measurement="W")
+    _set(hass, "sensor.grid_live", "-3000", unit_of_measurement="W")
+    _set(hass, PV_LIMIT, "5000")
+    now = dt_util.utcnow()
+    slot = coordinator.data.slot_at(now)
+    slot.action = Action.SELF_CONSUME
+    slot.battery_kw = 0.0
+    slot.grid_kw = -2.0
+    slot.pv_kw = 3.5
+    slot.load_kw = 0.5
+    slot.curtail_kw = 1.0
+    slot.import_price = 0.25
+    slot.export_price = 0.10
+    coordinator.settings["mode"] = Mode.AUTO
+    await controller.async_apply()
+    assert controller.curtailing
+    writes = written(number_calls)
+    assert writes[FEED_IN] == 2000
+    assert writes[PV_LIMIT] == 2500
+
+
+async def test_negative_import_price_zero_export_cap_with_curtail_disabled(hass: HomeAssistant, entry, setup) -> None:
+    """With negative-price curtailment disabled, a zero export cap still lets PV serve the house."""
+    number_calls, _ = setup
+    coordinator = entry.runtime_data.coordinator
+    controller = entry.runtime_data.controller
+    coordinator.config.update(
+        {
+            CONF_MAX_EXPORT_W: 0,
+            CONF_PV_LIMIT_MAX_W: 5000,
+            CONF_PV_POWER_ENTITY: "sensor.pv_live",
+            CONF_GRID_POWER_ENTITY: "sensor.grid_live",
+        }
+    )
+    _set(hass, "sensor.pv_live", "2000", unit_of_measurement="W")
+    _set(hass, "sensor.grid_live", "-1500", unit_of_measurement="W")
+    _set(hass, PV_LIMIT, "5000")
+    now = dt_util.utcnow()
+    slot = coordinator.data.slot_at(now)
+    slot.action = Action.SELF_CONSUME
+    slot.battery_kw = 0.0
+    slot.grid_kw = 0.0
+    slot.pv_kw = 2.0
+    slot.load_kw = 0.5
+    slot.curtail_kw = 1.5
+    slot.import_price = -0.05
+    slot.export_price = -0.05
+    coordinator.settings[SET_CURTAIL_NEGATIVE] = False
+    coordinator.settings["mode"] = Mode.AUTO
+    await controller.async_apply()
+    assert controller.curtailing
+    writes = written(number_calls)
+    assert writes[FEED_IN] == 0
+    assert writes[PV_LIMIT] == 450
+
+
+async def test_percent_pv_limit_reload_max_w_restores_original_percent(hass: HomeAssistant, entry, setup) -> None:
+    """Reloading a percent PV limiter with a new max_w still restores the original percent."""
+    number_calls, _ = setup
+    hass.states.async_set(PV_LIMIT, "80", {"min": 0, "max": 100, "unit_of_measurement": "%"})
+    hass.config_entries.async_update_entry(
+        entry,
+        options={**entry.data, CONF_PV_LIMIT_UNIT: PV_UNIT_PERCENT, CONF_PV_LIMIT_MAX_W: 5000},
+    )
+    await hass.async_block_till_done()
+    await _auto(hass, entry)
+    accept(hass, number_calls)
+    _set(hass, DESS, "off")
+    _set(hass, PV_LIMIT, "20")
+    number_calls.clear()
+
+    hass.config_entries.async_update_entry(
+        entry,
+        options={**entry.data, CONF_PV_LIMIT_UNIT: PV_UNIT_PERCENT, CONF_PV_LIMIT_MAX_W: 10000},
+    )
+    await hass.async_block_till_done()
+    number_calls.clear()
+
+    await entry.runtime_data.coordinator.async_set_setting("mode", "off")
+    await hass.async_block_till_done()
+    assert not entry.runtime_data.controller.active
+    assert written(number_calls)[PV_LIMIT] == 80.0
+
+
+async def test_untagged_price_archive_cleared_on_kind_migration(hass: HomeAssistant, entry, setup) -> None:
+    """Legacy archive rows without price_kind are dropped before accepting a tagged source."""
+    archive = entry.runtime_data.coordinator.price_archive
+    now = dt_util.utcnow()
+    old_key = (now - timedelta(days=2)).replace(minute=0, second=0, microsecond=0).isoformat()
+    archive.price_kind = None
+    archive.prices = {old_key: (0.42, None)}
+    archive.add_published(entry.runtime_data.coordinator.published, now, kind="spot")
+    assert archive.price_kind == "spot"
+    assert old_key not in archive.prices
+
+
+async def test_hp_block_history_persists_across_reload(hass: HomeAssistant, entry, setup, freezer) -> None:
+    """Finished blocks and recovery_until persist; exiting a block clears blocked_since on disk."""
+    from custom_components.energy_control.flexible.manager import FlexibleLoads
+
+    flex = await _hp_setup(hass, entry)
+    now = dt_util.utcnow()
+    await flex.async_apply(now)
+    assert flex.blocked_since == now
+    # Exiting block persists cleared blocked_since, finished block, and recovery_until.
+    flex.hp_modes = {}
+    await flex.async_apply(now + timedelta(minutes=30))
+    assert flex.blocked_since is None
+    assert flex.recovery_until is not None
+    assert len(flex.blocks) == 1
+
+    reloaded = FlexibleLoads(hass, entry.runtime_data.coordinator)
+    await reloaded.async_load()
+    assert reloaded.blocked_since is None
+    assert reloaded.recovery_until == flex.recovery_until
+    assert len(reloaded.blocks) == 1
 
 
 async def test_plan_has_pv_band_and_payload_extras(hass: HomeAssistant, entry, setup) -> None:

@@ -53,7 +53,7 @@ AC-coupled PV inverter when export prices go negative.
 
 ## Install
 
-Requires **Home Assistant 2026.10.4 or newer** (Python 3.14).
+Requires **Home Assistant 2026.11.2 or newer** (Python 3.14).
 
 1. HACS → ⋮ → *Custom repositories* → add this repository as *Integration*.
 2. Install **Energy Control**, restart Home Assistant.
@@ -359,11 +359,9 @@ uv venv --python 3.14 .venv && uv pip install --python .venv -r requirements_tes
 .venv/bin/pytest -q
 ```
 
-CI runs the full integration suite with the pinned fixture package on the tested minimum
-(2026.10.4). A second job checks every integration module and the pure optimizer, control and parser
-tests on current Home Assistant (2026.11.2). The published fixture package currently pins 2026.10.4
-and cannot load against 2026.11.2; full current-version fixture tests should be enabled when a matching
-package is published. `scripts/check_compatibility.py` verifies module imports independently.
+CI runs Ruff, module-import checks (`scripts/check_compatibility.py`), frontend syntax checks, and
+the full `pytest-homeassistant` suite on both the minimum supported release (`2026.11.2`) and the
+current release (`2026.12.3`).
 
 The optimizer, action mapping and attribute parsers are pure Python. Native Nord Pool and live
 telemetry adapters use Home Assistant APIs and have mocked integration tests.
