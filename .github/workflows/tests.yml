@@ -16,12 +16,16 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
+      # Resolve with the pins shipped in the Home Assistant wheel: otherwise pip picks
+      # newer transitive packages that the matching test fixtures do not support.
+      - run: |
+          pip install --no-deps "homeassistant==${{ matrix.homeassistant }}"
+          site=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          echo "PIP_CONSTRAINT=$site/homeassistant/package_constraints.txt" >> "$GITHUB_ENV"
       - if: matrix.homeassistant == '2026.11.2'
         run: pip install -r requirements_test.txt ruff
       - if: matrix.homeassistant != '2026.11.2'
-        run: >-
-          pip install "pytest-homeassistant==${{ matrix.homeassistant }}" ruff
-          -c "https://raw.githubusercontent.com/home-assistant/core/${{ matrix.homeassistant }}/homeassistant/package_constraints.txt"
+        run: pip install "pytest-homeassistant==${{ matrix.homeassistant }}" ruff
       - run: ruff check custom_components tests scripts
       - run: python scripts/check_compatibility.py
       - run: >-
