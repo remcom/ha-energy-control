@@ -44,6 +44,7 @@ class Desired:
     feed_in_limit: float
     curtail: bool
     export_limit_w: float = 0.0
+    block_export: bool = False  # exporting costs money right now, whatever the plan expected
 
 
 def desired_for(

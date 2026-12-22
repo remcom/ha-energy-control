@@ -14,16 +14,18 @@ def curtail_limit_w(
     grid_power_w: float | None,
     fallback_w: float,
     export_limit_w: float = 0.0,
+    extra_w: float = 0.0,
 ) -> float:
     """PV limit (W) that keeps grid export at or below ``export_limit_w``.
 
     When ``export_limit_w`` is zero (negative-price curtailment), feedback aims
     for a small import so we never export. With a nonzero export cap (positive
     prices), feedback targets ``-export_limit_w`` so permitted exports continue.
+    ``extra_w`` is PV the battery could take on top of the current balance.
     """
     target_grid_w = TARGET_IMPORT_W if export_limit_w <= 0 else -export_limit_w
     if pv_power_w is not None and grid_power_w is not None:
-        limit = pv_power_w + grid_power_w - target_grid_w
+        limit = pv_power_w + grid_power_w - target_grid_w + extra_w
     else:
         limit = fallback_w
     return max(0.0, min(max_w, limit))

@@ -498,6 +498,10 @@
       "title": "Energy Control vindt geen verbruikshistorie",
       "description": "De recorder heeft geen uurstatistieken voor {entity_id}, dus elk plan gaat uit van een vast huisverbruik van {fallback_w} W. Controleer dat de sensor een state class heeft (measurement voor vermogen, total/total_increasing voor energie) en wordt vastgelegd; de voorspelling wordt om de paar uur opnieuw opgebouwd."
     },
+    "energy_tax_missing": {
+      "title": "Energiebelasting staat op 0",
+      "description": "De prijzen komen van een bron met alleen spotprijzen, maar de energiebelasting is 0 EUR/kWh. Afname lijkt dan goedkoper dan die is, waardoor de batterij te weinig energie bewaart voor eigen gebruik. Vul de energiebelasting exclusief btw in onder Configureren > Prijzen, samen met de opslag van je leverancier. Betaal je echt geen energiebelasting, negeer dan deze melding."
+    },
     "export_price_missing": {
       "title": "Ruwe terugleverprijs ontbreekt",
       "description": "Het contract gebruikt spotvergoeding of schakelt hier binnen 60 dagen naar over. De all-in bron levert geen ruwe energieprijs. Kies een bron met spotprijzen, configureer de bron expliciet als spot-only of stel een vaste terugleververgoeding in. Batterijexport op basis van onbekende prijzen is geblokkeerd; onvolledige kosten en besparingen worden niet getoond."
