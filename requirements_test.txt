@@ -1,1 +1,4 @@
+# Home Assistant's own pins: without them pip picks newer transitive packages
+# (e.g. habluetooth 10) that the matching test fixtures do not support.
+-c https://raw.githubusercontent.com/home-assistant/core/2026.11.2/homeassistant/package_constraints.txt
 pytest-homeassistant==2026.11.2

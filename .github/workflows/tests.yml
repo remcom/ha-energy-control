@@ -19,7 +19,9 @@ jobs:
       - if: matrix.homeassistant == '2026.11.2'
         run: pip install -r requirements_test.txt ruff
       - if: matrix.homeassistant != '2026.11.2'
-        run: pip install "pytest-homeassistant==${{ matrix.homeassistant }}" ruff
+        run: >-
+          pip install "pytest-homeassistant==${{ matrix.homeassistant }}" ruff
+          -c "https://raw.githubusercontent.com/home-assistant/core/${{ matrix.homeassistant }}/homeassistant/package_constraints.txt"
       - run: ruff check custom_components tests scripts
       - run: python scripts/check_compatibility.py
       - run: >-
