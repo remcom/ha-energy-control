@@ -260,14 +260,14 @@ async def test_restore_issue_shows_values_in_entity_units(hass, entry, setup):
     """Users restore these values by hand: they must be in the entity's own unit."""
     controller = entry.runtime_data.controller
     number = {"kind": "number", "pv_unit": None, "pv_max_w": None}
-    controller.pending_restores = {
+    controller.restores.pending = {
         "number.charge": {**number, "value": 5000.0, "unit": "kW"},
         "number.pv": {**number, "value": 4000.0, "unit": "%", "pv_unit": "percent", "pv_max_w": 5000, "raw": 80.0},
         "number.pv_old": {**number, "value": 4000.0, "unit": "%", "pv_unit": "percent", "pv_max_w": 5000},
         "number.setpoint": {**number, "value": 50.0, "unit": "W"},
         "select.dess": {**number, "kind": "select", "value": "auto_vrm", "unit": None},
     }
-    controller._restore_issue()
+    controller.restores.update_issue()
     issue = ir.async_get(hass).async_get_issue(DOMAIN, f"pending_restores_{entry.entry_id}")
     assert issue.translation_placeholders == {
         "restores": "number.charge=5.0 kW, number.pv=80.0 %, number.pv_old=80.0 %, "

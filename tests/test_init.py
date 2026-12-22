@@ -9,6 +9,7 @@ from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
 from custom_components.energy_control.const import DOMAIN
+from custom_components.energy_control.control.decision import decide
 
 from .common import CHARGE, DESS, DISCHARGE, SETPOINT, accept, written
 
@@ -89,11 +90,10 @@ async def test_unload_restores(hass: HomeAssistant, entry, setup) -> None:
 
 async def test_stale_plan_falls_back(hass: HomeAssistant, entry, setup) -> None:
     """Without a fresh plan the controller falls back to self consumption."""
-    controller = entry.runtime_data.controller
-    action, _, status = controller.decide(dt_util.utcnow())
+    action, _, status = decide(hass, entry.runtime_data.coordinator, dt_util.utcnow())
     assert status == "ok"
     entry.runtime_data.coordinator.data.created -= timedelta(hours=2)
-    action, _, status = controller.decide(dt_util.utcnow())
+    action, _, status = decide(hass, entry.runtime_data.coordinator, dt_util.utcnow())
     assert status == "fallback_stale_plan"
     assert str(action) == "hold"
 

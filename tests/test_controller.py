@@ -30,6 +30,7 @@ from custom_components.energy_control.const import (
     SET_CURTAIL_NEGATIVE,
     Mode,
 )
+from custom_components.energy_control.control.decision import decide, propose
 from custom_components.energy_control.history import History
 from custom_components.energy_control.optimizer import Action, SlotPlan
 from custom_components.energy_control.providers.load import LoadProfile
@@ -225,7 +226,7 @@ async def test_override_respects_min_soc(hass: HomeAssistant, entry, setup) -> N
     await hass.services.async_call(
         DOMAIN, "override", {"action": "discharge_grid", "duration": {"minutes": 30}}, blocking=True
     )
-    action, _, status = entry.runtime_data.controller.decide(dt_util.utcnow())
+    action, _, status = decide(hass, entry.runtime_data.coordinator, dt_util.utcnow())
     assert action == Action.HOLD
     assert status == "min_soc_reached"
 
@@ -519,9 +520,9 @@ async def test_pv_production_is_summed_and_unknown_when_partial(hass: HomeAssist
     controller.config["pv_production_entities"] = ["sensor.pv_ac", "sensor.pv_dc"]
     _set(hass, "sensor.pv_ac", "800", unit_of_measurement="W")
     _set(hass, "sensor.pv_dc", "1.2", unit_of_measurement="kW")
-    assert controller._pv_production() == 2000
+    assert controller.readings.pv_production() == 2000
     _set(hass, "sensor.pv_dc", STATE_UNAVAILABLE)
-    assert controller._pv_production() is None
+    assert controller.readings.pv_production() is None
 
 
 async def test_cheapest_window_service(hass: HomeAssistant, entry, setup) -> None:
@@ -537,13 +538,12 @@ async def test_cheapest_window_service(hass: HomeAssistant, entry, setup) -> Non
 
 
 async def test_estimated_price_slot_falls_back_to_self_consumption(hass: HomeAssistant, entry, setup) -> None:
-    controller = entry.runtime_data.controller
     coordinator = entry.runtime_data.coordinator
     plan = coordinator.data
     plan.slots[0].price_estimated = True
     await coordinator.async_set_setting("mode", "auto")
     coordinator.async_set_updated_data(plan)
-    action, slot, status = controller._propose(dt_util.utcnow())
+    action, slot, status = propose(entry.runtime_data.coordinator, dt_util.utcnow())
     assert (action, slot, status) == (Action.SELF_CONSUME, None, "fallback_estimated_price")
 
 
