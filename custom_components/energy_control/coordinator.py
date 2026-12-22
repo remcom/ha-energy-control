@@ -82,7 +82,7 @@ from .providers.price_forecast import (
 from .providers.prices import ExportMode, PriceModel, PricePoint, parse_price_attributes
 from .providers.slots import Corrections, apply_corrections, build_slots
 from .providers.solar import EnergyInterval, energy_between, parse_pv_attributes, parse_solcast
-from .providers.telemetry import soc_reading, state_float
+from .providers.telemetry import soc_reading
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry

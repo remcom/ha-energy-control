@@ -78,6 +78,22 @@ def test_hold_with_export_blocks_charging():
 def test_curtail_sets_zero_feed_in():
     d = desired_for(Action.SELF_CONSUME, battery_kw=0, grid_kw=0, curtail=True, originals=ORIG, limits=LIMITS)
     assert d.feed_in_limit == 0
+    assert d.export_limit_w == 0
+    assert d.curtail
+
+
+def test_curtail_with_export_cap_preserves_allowed_export():
+    d = desired_for(
+        Action.SELF_CONSUME,
+        battery_kw=0,
+        grid_kw=-2.0,
+        curtail=True,
+        originals=ORIG,
+        limits=LIMITS,
+        export_limit_w=2000,
+    )
+    assert d.feed_in_limit == 2000
+    assert d.export_limit_w == 2000
     assert d.curtail
 
 
@@ -88,6 +104,17 @@ def test_pv_limit_feedback():
     assert curtail_limit_w(max_w=2700, pv_power_w=0, grid_power_w=300, fallback_w=0) == 250
     # No sensors: planned fallback, clamped.
     assert curtail_limit_w(max_w=2700, pv_power_w=None, grid_power_w=None, fallback_w=5000) == 2700
+
+
+def test_pv_limit_feedback_with_export_cap():
+    # House uses 500 W, PV produces 3500 W (grid = -3000 W), 2000 W export allowed -> limit to 2500 W.
+    assert (
+        curtail_limit_w(max_w=5000, pv_power_w=3500, grid_power_w=-3000, fallback_w=0, export_limit_w=2000) == 2500
+    )
+    # Without live sensors, fallback is used as-is (clamped).
+    assert (
+        curtail_limit_w(max_w=5000, pv_power_w=None, grid_power_w=None, fallback_w=2500, export_limit_w=2000) == 2500
+    )
 
 
 def test_pv_limit_units():

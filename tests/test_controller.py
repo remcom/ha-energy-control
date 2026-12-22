@@ -17,10 +17,17 @@ from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 from custom_components.energy_control.config_flow import victron_suggestions
 from custom_components.energy_control.const import (
+    CONF_GRID_POWER_ENTITY,
     CONF_LOAD_ENTITY,
+    CONF_MAX_EXPORT_W,
     CONF_PV_LIMIT_ENTITY,
+    CONF_PV_LIMIT_MAX_W,
+    CONF_PV_LIMIT_UNIT,
+    CONF_PV_POWER_ENTITY,
     CONF_SETPOINT_ENTITY,
     DOMAIN,
+    PV_UNIT_PERCENT,
+    Mode,
 )
 from custom_components.energy_control.history import History
 from custom_components.energy_control.optimizer import Action, SlotPlan
@@ -30,6 +37,7 @@ from .common import (
     CHARGE,
     DESS,
     DISCHARGE,
+    FEED_IN,
     PV_LIMIT,
     SETPOINT,
     accept,
@@ -678,10 +686,85 @@ async def test_flexible_loads_trigger_mid_quarter_and_convert_kw(hass: HomeAssis
     await flex.async_apply(mid)
     assert flex.hp_status == "blocked"
     assert flex.ev_status == "charging"
+    assert hass.states.get("switch.charger").state == "on"
     # Second tick 90s later: 4 kW * 90/3600 = 0.10 kWh deducted (not 0.0001 kWh).
     freezer.move_to(mid + timedelta(seconds=90))
     await flex.async_apply(mid + timedelta(seconds=90))
     assert coordinator.settings["ev_energy"] == pytest.approx(1.9, abs=0.01)
+
+
+async def test_positive_price_curtailment_keeps_export_cap(hass: HomeAssistant, entry, setup) -> None:
+    """Positive-price export curtailment keeps the permitted export cap on both actuators."""
+    number_calls, _ = setup
+    coordinator = entry.runtime_data.coordinator
+    controller = entry.runtime_data.controller
+    coordinator.config.update(
+        {
+            CONF_MAX_EXPORT_W: 2000,
+            CONF_PV_LIMIT_MAX_W: 5000,
+            CONF_PV_POWER_ENTITY: "sensor.pv_live",
+            CONF_GRID_POWER_ENTITY: "sensor.grid_live",
+        }
+    )
+    _set(hass, "sensor.pv_live", "3500", unit_of_measurement="W")
+    _set(hass, "sensor.grid_live", "-3000", unit_of_measurement="W")
+    _set(hass, PV_LIMIT, "5000")
+    now = dt_util.utcnow()
+    slot = coordinator.data.slot_at(now)
+    slot.action = Action.SELF_CONSUME
+    slot.battery_kw = 0.0
+    slot.grid_kw = -2.0
+    slot.pv_kw = 3.5
+    slot.load_kw = 0.5
+    slot.curtail_kw = 1.0
+    slot.import_price = 0.25
+    slot.export_price = 0.10
+    coordinator.settings["mode"] = Mode.AUTO
+    await controller.async_apply()
+    assert controller.curtailing
+    writes = written(number_calls)
+    assert writes[FEED_IN] == 2000
+    assert writes[PV_LIMIT] == 2500
+
+
+async def test_percent_pv_limit_reload_max_w_restores_original_percent(hass: HomeAssistant, entry, setup) -> None:
+    """Reloading a percent PV limiter with a new max_w still restores the original percent."""
+    number_calls, _ = setup
+    hass.states.async_set(PV_LIMIT, "80", {"min": 0, "max": 100, "unit_of_measurement": "%"})
+    hass.config_entries.async_update_entry(
+        entry,
+        options={**entry.data, CONF_PV_LIMIT_UNIT: PV_UNIT_PERCENT, CONF_PV_LIMIT_MAX_W: 5000},
+    )
+    await hass.async_block_till_done()
+    await _auto(hass, entry)
+    accept(hass, number_calls)
+    _set(hass, DESS, "off")
+    _set(hass, PV_LIMIT, "20")
+    number_calls.clear()
+
+    hass.config_entries.async_update_entry(
+        entry,
+        options={**entry.data, CONF_PV_LIMIT_UNIT: PV_UNIT_PERCENT, CONF_PV_LIMIT_MAX_W: 10000},
+    )
+    await hass.async_block_till_done()
+    number_calls.clear()
+
+    await entry.runtime_data.coordinator.async_set_setting("mode", "off")
+    await hass.async_block_till_done()
+    assert not entry.runtime_data.controller.active
+    assert written(number_calls)[PV_LIMIT] == 80.0
+
+
+async def test_untagged_price_archive_cleared_on_kind_migration(hass: HomeAssistant, entry, setup) -> None:
+    """Legacy archive rows without price_kind are dropped before accepting a tagged source."""
+    archive = entry.runtime_data.coordinator.price_archive
+    now = dt_util.utcnow()
+    old_key = (now - timedelta(days=2)).replace(minute=0, second=0, microsecond=0).isoformat()
+    archive.price_kind = None
+    archive.prices = {old_key: (0.42, None)}
+    archive.add_published(entry.runtime_data.coordinator.published, now, kind="spot")
+    assert archive.price_kind == "spot"
+    assert old_key not in archive.prices
 
 
 async def test_hp_block_history_persists_across_reload(hass: HomeAssistant, entry, setup, freezer) -> None:

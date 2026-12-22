@@ -18,6 +18,7 @@ from .data import EnergyControlData
 from .flexible.window import cheapest_window
 from .optimizer import Action
 
+
 def _finite(value: object) -> float:
     result = float(value)  # type: ignore[arg-type]
     if not isfinite(result):

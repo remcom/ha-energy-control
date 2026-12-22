@@ -43,6 +43,7 @@ class Desired:
     discharge_limit: float
     feed_in_limit: float
     curtail: bool
+    export_limit_w: float = 0.0
 
 
 def desired_for(
@@ -53,6 +54,7 @@ def desired_for(
     curtail: bool,
     originals: Originals,
     limits: Limits,
+    export_limit_w: float = 0.0,
 ) -> Desired:
     """Translate an action into ESS settings.
 
@@ -93,6 +95,7 @@ def desired_for(
         if grid_kw < 0 and abs(battery_kw) < 1e-3:
             charge = 0.0
 
+    capped_export = max(0.0, min(limits.max_export, export_limit_w)) if curtail else 0.0
     if curtail:
-        feed_in = 0.0
-    return Desired(action, setpoint, charge, discharge, feed_in, curtail)
+        feed_in = capped_export
+    return Desired(action, setpoint, charge, discharge, feed_in, curtail, capped_export)

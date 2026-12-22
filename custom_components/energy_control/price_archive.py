@@ -58,15 +58,17 @@ class PriceArchive:
         )
 
     def _ensure_kind(self, kind: str | None) -> bool:
-        """Reset archived prices if the source switched between all-in and raw spot."""
+        """Reset archived prices if provenance is missing or switched between all-in and raw spot."""
         if kind is None:
             return False
-        if self.price_kind is not None and self.price_kind != kind:
-            _LOGGER.info("Price kind changed from %s to %s; resetting price archive", self.price_kind, kind)
-            self.prices.clear()
-            self.price_kind = kind
-            return True
-        if self.price_kind is None:
+        if self.price_kind != kind:
+            if self.prices:
+                _LOGGER.info(
+                    "Price kind changed from %s to %s; resetting price archive",
+                    self.price_kind or "unknown",
+                    kind,
+                )
+                self.prices.clear()
             self.price_kind = kind
             return True
         return False
@@ -109,9 +111,11 @@ class PriceArchive:
         The state of a price sensor is the current all-in price, so its
         history is exactly the training data. Runs once per start.
         """
+        changed = self._ensure_kind(kind)
         if self._bootstrapped or self.days() >= 3 or "recorder" not in self.hass.config.components:
+            if changed:
+                self._save()
             return
-        self._ensure_kind(kind)
         self._bootstrapped = True
         from homeassistant.components.recorder import get_instance, history
 

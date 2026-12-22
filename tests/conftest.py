@@ -72,4 +72,17 @@ async def setup(hass: HomeAssistant, entry: MockConfigEntry, freezer):
         hass.states.async_set(call.data["entity_id"], call.data["option"], state.attributes)
 
     hass.services.async_register("select", "select_option", select)
+
+    async def switch_on(call) -> None:
+        state = hass.states.get(call.data["entity_id"])
+        attrs = state.attributes if state is not None else {}
+        hass.states.async_set(call.data["entity_id"], "on", attrs)
+
+    async def switch_off(call) -> None:
+        state = hass.states.get(call.data["entity_id"])
+        attrs = state.attributes if state is not None else {}
+        hass.states.async_set(call.data["entity_id"], "off", attrs)
+
+    hass.services.async_register("switch", "turn_on", switch_on)
+    hass.services.async_register("switch", "turn_off", switch_off)
     return number_calls, select_calls

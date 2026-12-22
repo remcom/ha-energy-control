@@ -83,7 +83,7 @@ from .const import (
     PV_UNIT_PERCENT,
     PV_UNIT_WATT,
 )
-from .coordinator import state_float
+from .providers.telemetry import state_float
 
 STEPS = ("prices", "pv", "battery", "load", "control", "heat_pump", "ev")
 
