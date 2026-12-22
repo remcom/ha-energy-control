@@ -547,6 +547,18 @@ class EnergyControlCoordinator(DataUpdateCoordinator[Plan]):
             )
         else:
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+        tax_issue = f"energy_tax_{self.config_entry.entry_id}"
+        if not model.includes_taxes and model.energy_tax == 0:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                tax_issue,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="energy_tax_missing",
+            )
+        else:
+            ir.async_delete_issue(self.hass, DOMAIN, tax_issue)
         run = partial(
             optimize, battery=self.battery_params(soc), grid=self.grid_params(), strategy=self.strategy(), now=now
         )

@@ -89,7 +89,7 @@ supports hourly and quarter-hour intervals. No manual template forecast is neede
 For sensor sources, EUR/kWh, EUR/MWh and ct/kWh are supported. Explicit other currencies/units are
 rejected; legacy sensors without a unit retain the EUR/kWh convention. NaN/infinity, invalid durations
 and negative PV/load data are rejected. A spot-only source must be configured with “Prices include
-taxes and fees” disabled. An all-in import price is never silently reused as spot export compensation.
+taxes and fees” disabled; an energy tax of 0 then raises a Repairs warning. An all-in import price is never silently reused as spot export compensation.
 
 Netting ends at local midnight on the configured date (default `2027-01-01`). A missing raw spot
 component raises a warning 60 days before the transition. Configure the actual fixed export contract,
@@ -176,7 +176,8 @@ claims.
 | Hold | max inverter power = 0 (grid covers load); charging blocked only when the plan exports PV on purpose. Used whenever the plan keeps the battery idle while importing: stored energy is worth more later, or the SoC is at the minimum |
 | Charge from grid | setpoint = max import, max charge power = planned charge power |
 | Discharge to grid | setpoint = −max export, max inverter power = planned discharge power |
-| Curtail (negative prices) | max feed‑in = 0, PV limit follows house load (grid import ≈ 50 W) |
+| Curtail (negative prices) | max feed‑in = 0, PV limit follows house load plus what the battery can still take (grid import ≈ 50 W) |
+| Any action except discharge to grid, while the export price is negative | max feed‑in = 0 even if the plan expects no surplus; the PV limiter steps in as soon as export is measured (needs the PV and grid power sensors) |
 
 Automatic control requires all four ESS numbers: grid setpoint, charge power, inverter power and
 feed-in limit. Missing configuration keeps the setup advisory with a Repairs explanation; an offline

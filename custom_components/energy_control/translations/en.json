@@ -498,6 +498,10 @@
       "title": "Energy Control found no consumption history",
       "description": "The recorder has no hourly statistics for {entity_id}, so every plan assumes a flat household load of {fallback_w} W. Make sure the sensor has a state class (measurement for power, total/total_increasing for energy) and is recorded; the forecast is rebuilt every few hours."
     },
+    "energy_tax_missing": {
+      "title": "Energy tax is set to 0",
+      "description": "Prices come from a spot-only source, but the energy tax is 0 EUR/kWh. Import then looks cheaper than it is, so the battery saves too little energy for your own use. Enter the energy tax excluding VAT under Configure > Prices, together with your supplier's markup. If you really pay no energy tax, ignore this message."
+    },
     "export_price_missing": {
       "title": "Raw export price is missing",
       "description": "Your contract uses spot compensation or switches to it within 60 days. The all-in source has no raw energy price. Supply a source with a spot component, explicitly configure a spot-only source, or choose the contracted fixed export price. Price-dependent battery export is blocked where the price is unknown; incomplete costs and savings are hidden."

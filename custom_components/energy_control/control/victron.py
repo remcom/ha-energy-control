@@ -73,6 +73,8 @@ _LOGGER = logging.getLogger(__name__)
 DESS_OFF_OPTIONS = ("off", "disabled", "0")
 WRITE_TOLERANCE_W = 5.0
 PV_LIMIT_HYSTERESIS_W = 40.0
+EXPORT_TOLERANCE_W = 100.0  # export above this counts as real surplus, not regulation noise
+CHARGE_ROOM_RETRY = timedelta(minutes=5)  # after export: wait before trusting the battery to take more PV
 REPLAN_SOC_DEVIATION = 5.0  # % points
 REPLAN_MIN_INTERVAL_S = 60  # minimum plan age before a drift-triggered replan
 DESS_ACK_TIMEOUT = timedelta(minutes=5)  # initial takeover: report a missing DESS off acknowledgement
@@ -143,6 +145,7 @@ class VictronController:
         self._dess_attempt: datetime | None = None
         self._dess_wait_since: datetime | None = None
         self._guard_replan: datetime | None = None
+        self._export_seen: datetime | None = None
 
     # --- lifecycle ---------------------------------------------------------
     @property
@@ -438,6 +441,18 @@ class VictronController:
                 return Action.HOLD, None, "fallback_export_price_unknown"
         return action, slot, status
 
+    def _export_costs_money(self, now: datetime) -> bool:
+        """Whether the published export price is negative right now.
+
+        Independent of the chosen action: overrides, manual modes and guards
+        act without a plan slot, and a plan slot may not expect any surplus.
+        """
+        if not self.coordinator.settings.get(SET_CURTAIL_NEGATIVE, True):
+            return False
+        plan = self.coordinator.data
+        slot = plan.slot_at(now) if plan else None
+        return slot is not None and slot.export_price_known and not slot.price_estimated and slot.export_price < 0
+
     # --- apply -------------------------------------------------------------
     async def async_apply(self) -> None:
         """Bring the hardware in line with the current decision."""
@@ -480,6 +495,8 @@ class VictronController:
             curtail = False
             export_limit_w = 0.0
 
+        block_export = action != Action.DISCHARGE_GRID and self._export_costs_money(now)
+
         try:
             self._validate_capabilities()
             if not await self._async_take_over():
@@ -519,6 +536,8 @@ class VictronController:
                 if desired.feed_in_limit >= 0
                 else limits.max_export,
             )
+            if block_export:
+                desired = replace(desired, feed_in_limit=0.0, export_limit_w=0.0, block_export=True)
             if (status.startswith("fallback_") or status.endswith("soc_reached")) and (
                 self._guard_replan is None or now - self._guard_replan >= timedelta(seconds=60)
             ):
@@ -975,9 +994,12 @@ class VictronController:
     ) -> None:
         if not self.config.get(CONF_PV_LIMIT_ENTITY):
             # Without a PV limiter only the feed-in limit can curtail.
-            self.curtailing = desired.curtail and bool(self.config.get(CONF_FEED_IN_LIMIT_ENTITY))
+            # A blocked export only costs production once the battery is full.
+            full = desired.block_export and desired.charge_limit == 0 and (self._pv_production(now) or 0.0) > 0
+            self.curtailing = (desired.curtail or full) and bool(self.config.get(CONF_FEED_IN_LIMIT_ENTITY))
             return
         max_w = float(self.config[CONF_PV_LIMIT_MAX_W])
+        guard_limit = self._export_guard_limit(desired, max_w, now) if desired.block_export else None
         if desired.curtail:
             if price_curtail and slot is not None and slot.import_price < 0:
                 limit = 0.0  # importing is paid: produce nothing
@@ -991,8 +1013,14 @@ class VictronController:
                     grid_power_w=self._power(CONF_GRID_POWER_ENTITY, now),
                     fallback_w=fallback,
                     export_limit_w=desired.export_limit_w,
+                    extra_w=0.0 if desired.export_limit_w > 0 else self._battery_room_w(desired, now),
                 )
             await self._write_pv_limit(limit)
+            if not self.curtailing:
+                self.curtailing = True
+                await self._async_save_store()
+        elif guard_limit is not None:
+            await self._write_pv_limit(guard_limit)
             if not self.curtailing:
                 self.curtailing = True
                 await self._async_save_store()
@@ -1001,6 +1029,45 @@ class VictronController:
             await self._restore_pv_limit(original if original is not None else max_w)
             self.curtailing = False
             await self._async_save_store()
+
+    def _export_guard_limit(self, desired: Desired, max_w: float, now: datetime | None) -> float | None:
+        """PV limit (W) that stops a surplus the plan did not expect; None = not needed.
+
+        Only measured export triggers it: a surplus the battery absorbs is welcome.
+        """
+        pv = self._power(CONF_PV_POWER_ENTITY, now)
+        grid = self._power(CONF_GRID_POWER_ENTITY, now)
+        if pv is None or grid is None:
+            # Blind: keep an active limit rather than releasing it into a negative price.
+            return self._pv_limit_reading_w() if self.curtailing else None
+        exporting = grid < -EXPORT_TOLERANCE_W
+        if not self.curtailing and not exporting:
+            return None
+        limit = curtail_limit_w(
+            max_w=max_w, pv_power_w=pv, grid_power_w=grid, fallback_w=max_w, extra_w=self._battery_room_w(desired, now)
+        )
+        return limit if exporting or limit < max_w else None
+
+    def _battery_room_w(self, desired: Desired, now: datetime | None) -> float:
+        """PV (W) the battery could take beyond the present balance.
+
+        The battery hides both a higher load (it discharges) and room for more
+        PV (it could charge faster) from the grid meter. Without this the limit
+        could only ever go down while the battery balances the house.
+        """
+        now = now or dt_util.utcnow()
+        grid = self._power(CONF_GRID_POWER_ENTITY, now)
+        battery = self._power(CONF_BATTERY_POWER_ENTITY, now)
+        if grid is None or battery is None:
+            return 0.0
+        if grid < -EXPORT_TOLERANCE_W:
+            self._export_seen = now  # the battery does not take it all (full or tapering)
+            return 0.0
+        max_charge = float(self.config[CONF_MAX_CHARGE_W])
+        allowed = max_charge if desired.charge_limit < 0 else min(max_charge, desired.charge_limit)
+        if allowed > 0 and (self._export_seen is None or now - self._export_seen >= CHARGE_ROOM_RETRY):
+            return max(0.0, allowed - battery)
+        return max(0.0, -battery)
 
     async def _restore_pv_limit(self, pv_original_w: float) -> None:
         """Restore the PV limiter using its original native value when compatible."""
