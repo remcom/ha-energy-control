@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_mock_service
+from pytest_homeassistant.common import MockConfigEntry, async_mock_service
 
 from custom_components.energy_control.const import (
     CONF_CAPACITY_KWH,
@@ -21,12 +21,6 @@ from custom_components.energy_control.const import (
 )
 
 from .common import CHARGE, DESS, DISCHARGE, FEED_IN, PRICE, PV_LIMIT, SETPOINT, SOC, set_hardware, set_prices
-
-
-@pytest.fixture(autouse=True)
-def auto_enable_custom_integrations(enable_custom_integrations):
-    """Load custom_components/ in every test."""
-    return
 
 
 @pytest.fixture

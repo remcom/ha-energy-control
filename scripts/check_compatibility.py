@@ -1,8 +1,4 @@
-"""Import every integration module against the selected Home Assistant release.
-
-Run alongside the pure tests when a current HA version is newer than the
-published pytest-homeassistant-custom-component fixture package supports.
-"""
+"""Import every integration module against the selected Home Assistant release."""
 
 import importlib
 import pkgutil

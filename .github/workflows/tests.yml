@@ -10,22 +10,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        homeassistant: ["2026.10.4", "2026.11.2"]
+        homeassistant: ["2026.11.2", "2026.12.3"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
-      - run: pip install -r requirements_test.txt ruff
-      # pytest-homeassistant-custom-component 0.13.375 patches habluetooth.util.recover_adapter,
-      # which was removed in habluetooth 10.x.
-      - if: matrix.homeassistant == '2026.10.4'
-        run: pip install "habluetooth<10"
-      # The published fixture package currently pins HA 2026.10.4. Use its
-      # matching release for integration tests; check all imports and pure
-      # behavior on current HA without loading incompatible fixture internals.
-      - if: matrix.homeassistant != '2026.10.4'
-        run: pip install --upgrade homeassistant==${{ matrix.homeassistant }}
+      - if: matrix.homeassistant == '2026.11.2'
+        run: pip install -r requirements_test.txt ruff
+      - if: matrix.homeassistant != '2026.11.2'
+        run: pip install "pytest-homeassistant==${{ matrix.homeassistant }}" ruff
       - run: ruff check custom_components tests scripts
       - run: python scripts/check_compatibility.py
       - run: >-
@@ -36,13 +30,5 @@ jobs:
           norm = lambda v: v.replace("-alpha.", "a").replace("-beta.", "b").replace("-rc.", "rc");
           assert m == c, f"manifest {m} != const {c}";
           assert norm(m) == p, f"manifest {m} ({norm(m)}) != pyproject {p}"'
-      - if: matrix.homeassistant == '2026.10.4'
-        run: pytest -q
-      - if: matrix.homeassistant != '2026.10.4'
-        env:
-          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
-        run: >-
-          python -c 'import homeassistant; import pytest;
-          raise SystemExit(pytest.main(["-q", "--noconftest", "-p", "pytest_asyncio.plugin", "tests/test_optimizer.py",
-          "tests/test_control.py", "tests/test_providers.py"]))'
+      - run: pytest -q
       - run: node --check custom_components/energy_control/frontend/energy-control-card.js

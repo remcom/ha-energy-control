@@ -13,7 +13,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import async_fire_time_changed, async_mock_service
+from pytest_homeassistant.common import async_fire_time_changed, async_mock_service
 
 from custom_components.energy_control.config_flow import victron_suggestions
 from custom_components.energy_control.const import (
