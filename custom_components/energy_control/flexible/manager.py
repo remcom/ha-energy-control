@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import replace
 from datetime import datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
@@ -42,7 +43,7 @@ from ..const import (
 from ..optimizer.model import Plan, SlotInput
 from ..providers.price_forecast import hour_key
 from ..providers.slots import floor_slot
-from ..providers.util import to_float
+from ..providers.telemetry import state_float
 from .ev import EvMode, deadline, ev_energy, schedule_ev
 from .heatpump import HeatPumpParams, HpMode, HpSlot, load_with_heat_pump, max_block, schedule_heat_pump
 from .hp_model import HeatPumpModel, fit_heat_pump
@@ -53,30 +54,29 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 EV_CHARGE_EFFICIENCY = 0.9
-MODE_KEYWORDS = {
-    HpMode.BLOCK: ("evu", "block", "sperr", "lock", "off"),
-    HpMode.NORMAL: ("normal",),
-    HpMode.COMFORT: ("comfort", "recommend", "increase"),
-    HpMode.BOOST: ("boost", "force"),
+# Short exact words require boundaries on both sides so "lock" does not match
+# "unlock" and "off" does not match "offset"; longer stems match as prefixes.
+MODE_PATTERNS: dict[HpMode, tuple[re.Pattern[str], ...]] = {
+    HpMode.BLOCK: (
+        re.compile(r"(?:^|[^a-z])(?:evu|lock|off)(?:$|[^a-z])"),
+        re.compile(r"(?:^|[^a-z])(?:block|sperr)"),
+    ),
+    HpMode.NORMAL: (re.compile(r"(?:^|[^a-z])normal"),),
+    HpMode.COMFORT: (re.compile(r"(?:^|[^a-z])(?:comfort|recommend|increase)"),),
+    HpMode.BOOST: (re.compile(r"(?:^|[^a-z])(?:boost|force)"),),
 }
 
 
 def sg_ready_options(options: list[str]) -> dict[HpMode, str]:
     """Map SG Ready states to a select's options by keyword."""
     found: dict[HpMode, str] = {}
-    for mode, words in MODE_KEYWORDS.items():
+    for mode, patterns in MODE_PATTERNS.items():
         for option in options:
-            if any(word in option.lower() for word in words) and option not in found.values():
+            lower = option.lower()
+            if any(p.search(lower) for p in patterns) and option not in found.values():
                 found[mode] = option
                 break
     return found
-
-
-def _state_float(hass: HomeAssistant, entity_id: str | None) -> float | None:
-    state = hass.states.get(entity_id) if entity_id else None
-    if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-        return None
-    return to_float(state.state)
 
 
 class FlexibleLoads:
@@ -103,6 +103,7 @@ class FlexibleLoads:
         self._ev_on: bool | None = None
         self._ev_delivered = 0.0
         self._last_tick: datetime | None = None
+        self._hp_confirmed = False
         self._conflict_logged = False
 
     @property
@@ -145,6 +146,17 @@ class FlexibleLoads:
         self.ev_active = bool(data.get("ev_active"))
         if since := data.get("blocked_since"):
             self.blocked_since = dt_util.parse_datetime(since)
+        if recovery := data.get("recovery_until"):
+            self.recovery_until = dt_util.parse_datetime(recovery)
+        cutoff = dt_util.utcnow() - timedelta(days=1)
+        blocks: list[tuple[datetime, datetime]] = []
+        for row in data.get("blocks") or []:
+            if isinstance(row, list) and len(row) == 2:
+                start = dt_util.parse_datetime(row[0])
+                end = dt_util.parse_datetime(row[1])
+                if start is not None and end is not None and end > cutoff:
+                    blocks.append((start, end))
+        self.blocks = blocks
 
     async def _async_save(self) -> None:
         await self._store.async_save(
@@ -152,6 +164,8 @@ class FlexibleLoads:
                 "hp_active": self.hp_active,
                 "ev_active": self.ev_active,
                 "blocked_since": self.blocked_since.isoformat() if self.blocked_since else None,
+                "recovery_until": self.recovery_until.isoformat() if self.recovery_until else None,
+                "blocks": [[s.isoformat(), e.isoformat()] for s, e in self.blocks],
             }
         )
 
@@ -187,7 +201,7 @@ class FlexibleLoads:
         forecast = self.coordinator.price_archive.temperature.get(hour_key(when))
         if forecast is not None:
             return forecast
-        return _state_float(self.hass, self.config.get(CONF_OUTDOOR_TEMP_ENTITY))
+        return state_float(self.hass, self.config.get(CONF_OUTDOOR_TEMP_ENTITY))
 
     # --- planning ------------------------------------------------------------
     def with_expected_load(self, slots: list[SlotInput]) -> list[SlotInput]:
@@ -276,20 +290,36 @@ class FlexibleLoads:
             total += (now - max(self.blocked_since, midnight)).total_seconds()
         return total / 3600
 
+    def _hp_mode_at(self, now: datetime) -> HpMode:
+        """Planned heat pump mode covering `now`.
+
+        The first plan slot starts at the replan timestamp (e.g. :00:03), so match
+        by quarter start rather than exact equality with `floor_slot(now)`.
+        """
+        bucket = floor_slot(now)
+        if bucket in self.hp_modes:
+            return self.hp_modes[bucket]
+        return next((mode for start, mode in self.hp_modes.items() if floor_slot(start) == bucket), HpMode.NORMAL)
+
+    def _ev_active_at(self, now: datetime) -> bool:
+        """True when an EV charging slot covers `now`."""
+        bucket = floor_slot(now)
+        return bucket in self.ev_slots or any(floor_slot(start) == bucket for start in self.ev_slots)
+
     def desired_hp_mode(self, now: datetime) -> tuple[HpMode, str]:
         """Planned mode for now, after the live safety guards."""
-        mode = self.hp_modes.get(floor_slot(now), HpMode.NORMAL)
+        mode = self._hp_mode_at(now)
         params = self.params()
         if mode != HpMode.BLOCK:
             return mode, "planned" if mode != HpMode.NORMAL else "normal"
-        outdoor = _state_float(self.hass, self.config.get(CONF_OUTDOOR_TEMP_ENTITY))
+        outdoor = state_float(self.hass, self.config.get(CONF_OUTDOOR_TEMP_ENTITY))
         if outdoor is None and self.config.get(CONF_OUTDOOR_TEMP_ENTITY):
             return HpMode.NORMAL, "outdoor_temperature_unknown"
         temp = outdoor if outdoor is not None else self.temperature_at(now)
         limit = max_block(temp, params)
-        if limit <= timedelta(0):
+        if limit <= timedelta(0) or params.max_block_minutes <= 0:
             return HpMode.NORMAL, "too_cold_to_block"
-        indoor = _state_float(self.hass, self.config.get(CONF_INDOOR_TEMP_ENTITY))
+        indoor = state_float(self.hass, self.config.get(CONF_INDOOR_TEMP_ENTITY))
         if indoor is not None and indoor < float(self.config[CONF_INDOOR_MIN_TEMP]):
             return HpMode.NORMAL, "house_too_cold"
         if self.recovery_until is not None and now < self.recovery_until:
@@ -308,7 +338,8 @@ class FlexibleLoads:
                 return mapping[candidate]
         return None
 
-    async def _async_write_hp(self, mode: HpMode) -> None:
+    async def _async_write_hp(self, mode: HpMode) -> bool:
+        """Apply the heat pump mode; return True if a service call was sent."""
         entity_id = self.config[CONF_HP_CONTROL_ENTITY]
         state = self.hass.states.get(entity_id)
         if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
@@ -321,7 +352,8 @@ class FlexibleLoads:
                 await self.hass.services.async_call(
                     "select", "select_option", {"entity_id": entity_id, "option": option}, blocking=True
                 )
-            return
+                return True
+            return False
         blocks_on = bool(self.config[CONF_HP_SWITCH_ON_BLOCKS])
         turn_on = (mode == HpMode.BLOCK) == blocks_on
         if (state.state == STATE_ON) != turn_on:
@@ -329,6 +361,8 @@ class FlexibleLoads:
             await self.hass.services.async_call(
                 domain, "turn_on" if turn_on else "turn_off", {"entity_id": entity_id}, blocking=True
             )
+            return True
+        return False
 
     async def _async_apply_hp(self, now: datetime) -> None:
         if not self.hp_configured:
@@ -340,22 +374,30 @@ class FlexibleLoads:
             return
         mode, status = self.desired_hp_mode(now)
         try:
-            await self._async_write_hp(mode)
+            wrote = await self._async_write_hp(mode)
         except HomeAssistantError as err:
             self.hp_status = "unavailable"
             _LOGGER.debug("Heat pump control: %s", err)
             return
         if self.hp_mode is not None and mode == self.hp_mode:
-            self._check_conflict(mode)
+            if not wrote:
+                self._hp_confirmed = True
+                self._conflict_logged = False
+            elif self._hp_confirmed:
+                self._check_conflict(mode)
+        else:
+            self._hp_confirmed = not wrote
+            self._conflict_logged = False
+        prev_blocked = self.blocked_since
         if mode == HpMode.BLOCK and self.blocked_since is None:
             self.blocked_since = now
         elif mode != HpMode.BLOCK and self.blocked_since is not None:
             self._finish_block(now)
-        changed = not self.hp_active
+        changed = not self.hp_active or self.blocked_since != prev_blocked
         self.hp_active = True
         self.hp_mode = mode
         self.hp_status = status
-        if changed or mode == HpMode.BLOCK:
+        if changed:
             await self._async_save()
 
     def _finish_block(self, now: datetime) -> None:
@@ -422,7 +464,7 @@ class FlexibleLoads:
 
     def ev_need_kwh(self) -> float:
         """Energy still to charge (kWh, at the wall)."""
-        soc = _state_float(self.hass, self.config.get(CONF_EV_SOC_ENTITY))
+        soc = state_float(self.hass, self.config.get(CONF_EV_SOC_ENTITY))
         capacity = float(self.config.get(CONF_EV_CAPACITY_KWH) or 0)
         if soc is not None and capacity > 0:
             target = float(self.settings.get(SET_EV_TARGET_SOC, 80))
@@ -441,7 +483,7 @@ class FlexibleLoads:
             self.ev_status = "manual"
             return
         need = self.ev_need_kwh()
-        charge = self._ev_plugged() and need > 0 and floor_slot(now) in self.ev_slots
+        charge = self._ev_plugged() and need > 0 and self._ev_active_at(now)
         await self._count_delivered(now)
         try:
             await self._async_switch_ev(charge)
@@ -460,7 +502,7 @@ class FlexibleLoads:
         if not self._ev_on or last is None or self.config.get(CONF_EV_SOC_ENTITY):
             return
         seconds = min(120.0, (now - last).total_seconds())
-        measured = _state_float(self.hass, self.config.get(CONF_EV_POWER_ENTITY))
+        measured = state_float(self.hass, self.config.get(CONF_EV_POWER_ENTITY))
         power_kw = measured / 1000 if measured is not None else float(self.config[CONF_EV_POWER_W]) / 1000
         self._ev_delivered += max(0.0, power_kw) * seconds / 3600
         if self._ev_delivered >= 0.1:

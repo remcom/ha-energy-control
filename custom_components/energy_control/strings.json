@@ -526,6 +526,9 @@
     },
     "no_window": {
       "message": "No window of that length fits between the earliest start and the latest end within the known prices."
+    },
+    "multiple_entries": {
+      "message": "Multiple Energy Control entries are loaded; pass config_entry_id explicitly."
     }
   }
 }

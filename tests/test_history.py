@@ -228,3 +228,26 @@ async def test_daily_flows_and_costs(hass, freezer):
     costs = h.costs_since(now - timedelta(hours=2))
     assert costs[0]["baseline"] == pytest.approx(-0.25 * 0.20)
     assert costs[0]["actual"] == -0.05
+
+
+async def test_costs_since_scales_partial_slot_baseline(hass, freezer):
+    """Partial observed costs are compared against coverage-scaled baseline and planned costs."""
+    freezer.move_to("2026-11-15T12:00:00+00:00")
+    now = dt_util.utcnow()
+    h = History(hass, "partial_costs")
+    h.records = [
+        {
+            "start": (now - timedelta(minutes=15)).isoformat(),
+            "coverage": 0.5,
+            "actual_load_kw": 2.0,
+            "actual_pv_kw": 0.0,
+            "actual_cost": 0.075,
+            "planned_cost": 0.15,
+            "import_price": 0.30,
+            "export_price": 0.05,
+        }
+    ]
+    row = h.costs_since(now - timedelta(hours=1))[0]
+    assert row["actual"] == pytest.approx(0.075)
+    assert row["planned"] == pytest.approx(0.075)
+    assert row["baseline"] == pytest.approx(0.075)

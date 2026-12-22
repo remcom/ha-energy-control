@@ -171,6 +171,30 @@ def test_mixed_resolution_prices_do_not_overlap():
     assert price_at(points, datetime(2026, 11, 15, 10, 20, tzinfo=UTC)).price == 0.30
 
 
+def test_finer_resolution_wins_same_start_and_null_keys_skipped():
+    attrs = {
+        "unit_of_measurement": "EUR/kWh",
+        "raw_today": [
+            {"start": "2026-11-15T10:00:00+00:00", "end": "2026-11-15T10:15:00+00:00", "value": 0.12},
+            {"start": "2026-11-15T10:15:00+00:00", "end": "2026-11-15T10:30:00+00:00", "value": 0.18},
+        ],
+        "prices": [
+            {"start": "2026-11-15T10:00:00+00:00", "end": "2026-11-15T11:00:00+00:00", "price": None, "value": 0.25},
+        ],
+    }
+    points = parse_price_attributes(attrs)
+    assert points[0].minutes == 15
+    assert points[0].price == 0.12
+    # When only the hourly row carries a non-null fallback key, it is still parsed.
+    single = parse_price_attributes(
+        {
+            "unit_of_measurement": "EUR/kWh",
+            "prices": [{"start": "2026-11-15T10:00:00+00:00", "price": None, "value": 0.25}],
+        }
+    )
+    assert single[0].price == 0.25
+
+
 def test_pv_parsers_skip_non_numeric_values():
     """A broken forecast value is skipped instead of failing the whole plan."""
     solcast = {

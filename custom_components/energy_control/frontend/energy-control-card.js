@@ -168,6 +168,10 @@ class EnergyControlCard extends HTMLElement {
       this._unsub = await this._hass.connection.subscribeMessage((data) => {
         this._data = data;
         this._error = null;
+        if (this._hovering) {
+          this._renderPending = true;
+          return;
+        }
         this._render();
       }, msg);
     } catch (err) {
@@ -1158,12 +1162,18 @@ class EnergyControlCard extends HTMLElement {
     const cursor = svg.querySelector(".cursor");
     let shown = null;
     const reset = () => {
+      this._hovering = false;
       shown = null;
       out.innerHTML = this._readoutDefault ?? "";
       out.classList.remove("live");
       cursor?.setAttribute("visibility", "hidden");
+      if (this._renderPending) {
+        this._renderPending = false;
+        this._render();
+      }
     };
     const move = (ev) => {
+      this._hovering = true;
       const rect = svg.getBoundingClientRect();
       const px = ((ev.clientX - rect.left) / rect.width) * this._chartWidth;
       const row = this._hoverRows.find((r) => this._hoverGeom.x(r.t) <= px && px < this._hoverGeom.x(r.t1));

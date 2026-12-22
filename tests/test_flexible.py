@@ -140,6 +140,8 @@ def test_sg_ready_option_mapping():
         HpMode.COMFORT: "Comfort mode",
         HpMode.BOOST: "Boost mode",
     }
+    # Substrings like "unlock" or "offset" must never be misclassified as BLOCK.
+    assert sg_ready_options(["Normal", "Unlock", "Offset"]) == {HpMode.NORMAL: "Normal"}
 
 
 # --- EV -----------------------------------------------------------------------

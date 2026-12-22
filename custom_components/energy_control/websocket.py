@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from math import isfinite
 from typing import Any
 
 import voluptuous as vol
@@ -10,7 +11,7 @@ from homeassistant.components import websocket_api
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -107,11 +108,22 @@ def build_payload(data: EnergyControlData, history_hours: float) -> dict[str, An
     }
 
 
+MAX_HISTORY_HOURS = 24 * 30
+SOC_PUSH_THROTTLE_S = 30.0
+
+
+def _valid_history_hours(value: object) -> float:
+    result = float(value)  # type: ignore[arg-type]
+    if not isfinite(result) or not 0 <= result <= MAX_HISTORY_HOURS:
+        raise vol.Invalid(f"history_hours must be between 0 and {MAX_HISTORY_HOURS}")
+    return result
+
+
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "energy_control/get",
         vol.Optional("entry_id"): str,
-        vol.Optional("history_hours", default=24): vol.Coerce(float),
+        vol.Optional("history_hours", default=24): _valid_history_hours,
     }
 )
 @callback
@@ -128,7 +140,7 @@ def ws_get(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg:
     {
         vol.Required("type"): "energy_control/subscribe",
         vol.Optional("entry_id"): str,
-        vol.Optional("history_hours", default=24): vol.Coerce(float),
+        vol.Optional("history_hours", default=24): _valid_history_hours,
     }
 )
 @callback
@@ -140,21 +152,40 @@ def ws_subscribe(hass: HomeAssistant, connection: websocket_api.ActiveConnection
         return
     hours = msg["history_hours"]
     entry_id = data.coordinator.config_entry.entry_id
-    state: dict[str, Any] = {"data": data, "payload": None, "unsubs": []}
+    state: dict[str, Any] = {"data": data, "payload": None, "unsubs": [], "soc_timer": None, "last_soc_push": None}
 
     @callback
     def push() -> None:
+        if state["soc_timer"] is not None:
+            state["soc_timer"]()
+            state["soc_timer"] = None
+        state["last_soc_push"] = dt_util.utcnow()
         payload = build_payload(state["data"], hours)
         if payload != state["payload"]:
             state["payload"] = payload
             connection.send_message(websocket_api.event_message(msg["id"], payload))
 
     @callback
-    def on_soc_changed(_event: Event[EventStateChangedData]) -> None:
+    def _deferred_soc_push(_now: Any) -> None:
+        state["soc_timer"] = None
         push()
 
     @callback
+    def on_soc_changed(_event: Event[EventStateChangedData]) -> None:
+        # Throttle live SoC pushes so rapid battery reports do not rebuild the full payload constantly.
+        last = state["last_soc_push"]
+        now = dt_util.utcnow()
+        if last is None or (now - last).total_seconds() >= SOC_PUSH_THROTTLE_S:
+            push()
+        elif state["soc_timer"] is None:
+            remaining = max(1.0, SOC_PUSH_THROTTLE_S - (now - last).total_seconds())
+            state["soc_timer"] = async_call_later(hass, remaining, _deferred_soc_push)
+
+    @callback
     def detach() -> None:
+        if state["soc_timer"] is not None:
+            state["soc_timer"]()
+            state["soc_timer"] = None
         for unsub in state["unsubs"]:
             unsub()
         state["unsubs"] = []

@@ -646,6 +646,66 @@ async def test_plan_includes_heat_pump_and_ev(hass: HomeAssistant, entry, setup)
     assert {s.start for s in charging} == coordinator.flex.ev_slots
 
 
+async def test_flexible_loads_trigger_mid_quarter_and_convert_kw(hass: HomeAssistant, entry, setup, freezer) -> None:
+    """Mid-quarter slot starts (e.g. :05:03) still activate HP/EV, and kW EV power scales to W."""
+    from custom_components.energy_control.flexible.heatpump import HpMode
+    from custom_components.energy_control.providers.slots import floor_slot
+
+    coordinator = entry.runtime_data.coordinator
+    coordinator.config.update(
+        {
+            "hp_control_entity": HP_SELECT,
+            "outdoor_temp_entity": "sensor.outdoor",
+            "ev_switch_entity": "switch.charger",
+            "ev_power_entity": "sensor.ev_power",
+            "ev_power_w": 4000,
+            "hp_comfort": False,
+        }
+    )
+    _set(hass, HP_SELECT, "Normal mode", options=HP_OPTIONS)
+    _set(hass, "sensor.outdoor", "10", unit_of_measurement="°C")
+    _set(hass, "switch.charger", "off")
+    _set(hass, "sensor.ev_power", "4.0", unit_of_measurement="kW")
+    await coordinator.async_set_setting("mode", "auto")
+    await coordinator.async_set_setting("hp_control", True)
+    await coordinator.async_set_setting("ev_energy", 2.0)
+
+    mid = floor_slot(dt_util.utcnow()) + timedelta(minutes=5, seconds=3)
+    freezer.move_to(mid)
+    flex = coordinator.flex
+    flex.hp_modes = {mid: HpMode.BLOCK}
+    flex.ev_slots = {mid}
+    await flex.async_apply(mid)
+    assert flex.hp_status == "blocked"
+    assert flex.ev_status == "charging"
+    # Second tick 90s later: 4 kW * 90/3600 = 0.10 kWh deducted (not 0.0001 kWh).
+    freezer.move_to(mid + timedelta(seconds=90))
+    await flex.async_apply(mid + timedelta(seconds=90))
+    assert coordinator.settings["ev_energy"] == pytest.approx(1.9, abs=0.01)
+
+
+async def test_hp_block_history_persists_across_reload(hass: HomeAssistant, entry, setup, freezer) -> None:
+    """Finished blocks and recovery_until persist; exiting a block clears blocked_since on disk."""
+    from custom_components.energy_control.flexible.manager import FlexibleLoads
+
+    flex = await _hp_setup(hass, entry)
+    now = dt_util.utcnow()
+    await flex.async_apply(now)
+    assert flex.blocked_since == now
+    # Exiting block persists cleared blocked_since, finished block, and recovery_until.
+    flex.hp_modes = {}
+    await flex.async_apply(now + timedelta(minutes=30))
+    assert flex.blocked_since is None
+    assert flex.recovery_until is not None
+    assert len(flex.blocks) == 1
+
+    reloaded = FlexibleLoads(hass, entry.runtime_data.coordinator)
+    await reloaded.async_load()
+    assert reloaded.blocked_since is None
+    assert reloaded.recovery_until == flex.recovery_until
+    assert len(reloaded.blocks) == 1
+
+
 async def test_plan_has_pv_band_and_payload_extras(hass: HomeAssistant, entry, setup) -> None:
     import json
     from pathlib import Path

@@ -152,18 +152,32 @@ def _parse_quarters(block: Mapping[str, Any], scale: float) -> list[PricePoint]:
     return points
 
 
+def _first_dt(item: Mapping[str, Any], keys: tuple[str, ...]) -> datetime | None:
+    for key in keys:
+        if key in item and (dt := parse_dt(item[key])) is not None:
+            return dt
+    return None
+
+
+def _first_float(item: Mapping[str, Any], keys: tuple[str, ...]) -> float | None:
+    for key in keys:
+        if key in item and (val := to_float(item[key])) is not None:
+            return val
+    return None
+
+
 def _parse_list(items: Iterable[Any], scale: float) -> list[PricePoint]:
     raw: list[tuple[datetime, float, float | None, datetime | None]] = []
     for item in items:
         if not isinstance(item, Mapping):
             continue
-        start = next((parse_dt(item[k]) for k in TIME_KEYS if k in item), None)
-        value = next((to_float(item[k]) for k in VALUE_KEYS if k in item), None)
-        spot = next((to_float(item[k]) for k in SPOT_KEYS if k in item), None)
-        if value is None and (ct := next((to_float(item[k]) for k in CT_VALUE_KEYS if k in item), None)) is not None:
+        start = _first_dt(item, TIME_KEYS)
+        value = _first_float(item, VALUE_KEYS)
+        spot = _first_float(item, SPOT_KEYS)
+        if value is None and (ct := _first_float(item, CT_VALUE_KEYS)) is not None:
             # ct/kWh: rescale to the entity's unit so the common scale below applies.
             value = ct * 0.01 / scale
-            ct_spot = next((to_float(item[k]) for k in CT_SPOT_KEYS if k in item), None)
+            ct_spot = _first_float(item, CT_SPOT_KEYS)
             spot = ct_spot * 0.01 / scale if ct_spot is not None else spot
         if start is None or value is None:
             continue
@@ -206,7 +220,10 @@ def parse_price_attributes(attributes: Mapping[str, Any], unit: str | None = Non
 
     unique: dict[datetime, PricePoint] = {}
     for point in points:
-        unique[point.start] = point
+        existing = unique.get(point.start)
+        # Prefer finer-resolution intervals when multiple lists publish the same start.
+        if existing is None or point.minutes <= existing.minutes:
+            unique[point.start] = point
     # Sources can publish several resolutions (e.g. hourly and quarter-hour
     # lists). Shorten an interval that runs into the next one so intervals
     # never overlap: price_at relies on that.

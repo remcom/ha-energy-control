@@ -526,6 +526,9 @@
     },
     "no_window": {
       "message": "Er past geen venster van die lengte tussen de vroegste start en het uiterlijke einde binnen de bekende prijzen."
+    },
+    "multiple_entries": {
+      "message": "Er zijn meerdere Energy Control-configuraties geladen; geef config_entry_id expliciet op."
     }
   }
 }

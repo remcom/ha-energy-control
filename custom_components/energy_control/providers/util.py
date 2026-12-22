@@ -28,5 +28,5 @@ def parse_dt(value: Any) -> datetime | None:
     else:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)

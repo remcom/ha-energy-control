@@ -317,8 +317,10 @@ def _slot_plan(
             reason = "idle"
     if flow.overload > EPS:
         reason = f"unavoidable grid import exceeds limit by {flow.overload / slot.hours:.3f} kW; " + reason
-    if flow.curtailed > 1e-3 and slot.export_price < 0:
-        reason = f"curtail PV (export {slot.export_price * 100:.1f} ct/kWh); " + reason
+    if flow.curtailed > 1e-3 and (slot.export_price < 0 or slot.import_price < 0):
+        price = slot.export_price if slot.export_price < 0 else slot.import_price
+        label = "export" if slot.export_price < 0 else "import"
+        reason = f"curtail PV ({label} {price * 100:.1f} ct/kWh); " + reason
 
     capacity = battery.capacity_kwh or 1.0
     hours = slot.hours or 0.25

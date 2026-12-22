@@ -8,7 +8,6 @@ from datetime import date, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.debounce import Debouncer
@@ -72,12 +71,18 @@ from .optimizer import Action, BatteryParams, GridParams, Plan, Strategy, optimi
 from .price_archive import PriceArchive
 from .providers.load import LoadProfile, build_load_profile
 from .providers.nordpool import NordPoolForecast
-from .providers.price_forecast import PriceEstimator, calibrate_external, hour_key, spot_relation, with_spot
+from .providers.price_forecast import (
+    Observation,
+    PriceEstimator,
+    calibrate_external,
+    hour_key,
+    spot_relation,
+    with_spot,
+)
 from .providers.prices import ExportMode, PriceModel, PricePoint, parse_price_attributes
 from .providers.slots import Corrections, apply_corrections, build_slots
 from .providers.solar import EnergyInterval, energy_between, parse_pv_attributes, parse_solcast
-from .providers.telemetry import soc_reading
-from .providers.util import to_float
+from .providers.telemetry import soc_reading, state_float
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -96,28 +101,18 @@ class Override:
     power_w: float | None = None
 
 
-def state_float(hass: HomeAssistant, entity_id: str | None) -> float | None:
-    """Numeric state of an entity, or None."""
-    if not entity_id:
-        return None
-    state = hass.states.get(entity_id)
-    if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
-        return None
-    value = to_float(state.state)
-    if value is None:
-        return None
-    unit = str(state.attributes.get("unit_of_measurement") or "")
-    if unit == "kW":
-        value *= 1000
-    return value
-
-
 def _estimate(
-    observations: list[Any], weather: dict[datetime, Any], tz: Any, now: datetime, start: datetime, end: datetime
+    observations: list[Any],
+    weather: dict[datetime, Any],
+    tz: Any,
+    now: datetime,
+    start: datetime,
+    end: datetime,
+    published_future: list[Observation] | None = None,
 ) -> list[PricePoint]:
     """Fit and run the built-in price model (CPU work, runs in the executor)."""
     estimator = PriceEstimator(observations, weather, tz, now)
-    return estimator.estimate(start, end, []) if estimator.usable else []
+    return estimator.estimate(start, end, published_future or []) if estimator.usable else []
 
 
 class EnergyControlCoordinator(DataUpdateCoordinator[Plan]):
@@ -414,10 +409,11 @@ class EnergyControlCoordinator(DataUpdateCoordinator[Plan]):
     async def _async_price_estimates(self, now: datetime, tz: Any) -> list[PricePoint]:
         """Estimated quarters between the published prices and the estimate horizon."""
         archive = self.price_archive
-        archive.add_published(self.published, now)
+        price_kind = "spot" if self.nordpool or not bool(self.config[CONF_PRICE_INCLUDES_TAXES]) else "all_in"
+        archive.add_published(self.published, now, kind=price_kind)
         await archive.async_update_weather(self.config.get(CONF_WEATHER_ENTITY), self.pv, now)
         if not self.nordpool and self.config.get(CONF_PRICE_ENTITY):
-            await archive.async_bootstrap(self.config[CONF_PRICE_ENTITY], now)
+            await archive.async_bootstrap(self.config[CONF_PRICE_ENTITY], now, kind=price_kind)
         self.price_estimate_source = None
         if not self.settings.get(SET_PRICE_ESTIMATES, True) or not self.published:
             return []
@@ -425,6 +421,15 @@ class EnergyControlCoordinator(DataUpdateCoordinator[Plan]):
         end = now + timedelta(hours=PRICE_ESTIMATE_HOURS)
         if start >= end:
             return []
+        # Expand published points after `now` to quarters so level_before() sees all of today.
+        future_obs: list[Observation] = []
+        for p in self.published:
+            if p.end <= now or p.estimated:
+                continue
+            q = max(p.start, now)
+            while q < p.end:
+                future_obs.append(Observation(q, p.price, p.spot))
+                q += timedelta(minutes=15)
         relation = spot_relation(self.published)
         estimates: list[PricePoint] = []
         external_entity = self.config.get(CONF_PRICE_FORECAST_ENTITY)
@@ -442,18 +447,33 @@ class EnergyControlCoordinator(DataUpdateCoordinator[Plan]):
                     when += timedelta(minutes=15)
             if estimates:
                 self.price_estimate_source = "external"
-        covered = estimates[-1].end if estimates else start
-        if covered < end:
-            built_in = await self.hass.async_add_executor_job(
-                _estimate, archive.observations(), archive.weather_map(), tz, now, covered, end
-            )
-            if built_in:
-                estimates.extend(built_in)
-                self.price_estimate_source = self.price_estimate_source or "built_in"
+        estimates.sort(key=lambda p: p.start)
+        # Fill any missing spans (before the first external point, gaps, or tail) with the built-in model.
+        gap_starts: list[tuple[datetime, datetime]] = []
+        cursor = start
+        for point in estimates:
+            if point.start > cursor:
+                gap_starts.append((cursor, min(point.start, end)))
+            if point.end > cursor:
+                cursor = point.end
+        if cursor < end:
+            gap_starts.append((cursor, end))
+        if gap_starts:
+            observations = archive.observations()
+            weather = archive.weather_map()
+            for gap_start, gap_end in gap_starts:
+                built_in = await self.hass.async_add_executor_job(
+                    _estimate, observations, weather, tz, now, gap_start, gap_end, future_obs
+                )
+                if built_in:
+                    estimates.extend(built_in)
+                    self.price_estimate_source = self.price_estimate_source or "built_in"
         # Contiguous quarters only: build_slots stops at a gap.
         result: list[PricePoint] = []
         expected = start
         for point in sorted(estimates, key=lambda p: p.start):
+            if point.start < expected:
+                continue
             if point.start != expected:
                 break
             result.append(point)
