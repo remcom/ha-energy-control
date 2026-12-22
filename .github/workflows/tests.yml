@@ -17,6 +17,10 @@ jobs:
         with:
           python-version: "3.14"
       - run: pip install -r requirements_test.txt ruff
+      # pytest-homeassistant-custom-component 0.13.375 patches habluetooth.util.recover_adapter,
+      # which was removed in habluetooth 10.x.
+      - if: matrix.homeassistant == '2026.10.4'
+        run: pip install "habluetooth<10"
       # The published fixture package currently pins HA 2026.10.4. Use its
       # matching release for integration tests; check all imports and pure
       # behavior on current HA without loading incompatible fixture internals.

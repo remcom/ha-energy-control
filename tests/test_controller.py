@@ -27,6 +27,7 @@ from custom_components.energy_control.const import (
     CONF_SETPOINT_ENTITY,
     DOMAIN,
     PV_UNIT_PERCENT,
+    SET_CURTAIL_NEGATIVE,
     Mode,
 )
 from custom_components.energy_control.history import History
@@ -725,6 +726,41 @@ async def test_positive_price_curtailment_keeps_export_cap(hass: HomeAssistant, 
     writes = written(number_calls)
     assert writes[FEED_IN] == 2000
     assert writes[PV_LIMIT] == 2500
+
+
+async def test_negative_import_price_zero_export_cap_with_curtail_disabled(hass: HomeAssistant, entry, setup) -> None:
+    """With negative-price curtailment disabled, a zero export cap still lets PV serve the house."""
+    number_calls, _ = setup
+    coordinator = entry.runtime_data.coordinator
+    controller = entry.runtime_data.controller
+    coordinator.config.update(
+        {
+            CONF_MAX_EXPORT_W: 0,
+            CONF_PV_LIMIT_MAX_W: 5000,
+            CONF_PV_POWER_ENTITY: "sensor.pv_live",
+            CONF_GRID_POWER_ENTITY: "sensor.grid_live",
+        }
+    )
+    _set(hass, "sensor.pv_live", "2000", unit_of_measurement="W")
+    _set(hass, "sensor.grid_live", "-1500", unit_of_measurement="W")
+    _set(hass, PV_LIMIT, "5000")
+    now = dt_util.utcnow()
+    slot = coordinator.data.slot_at(now)
+    slot.action = Action.SELF_CONSUME
+    slot.battery_kw = 0.0
+    slot.grid_kw = 0.0
+    slot.pv_kw = 2.0
+    slot.load_kw = 0.5
+    slot.curtail_kw = 1.5
+    slot.import_price = -0.05
+    slot.export_price = -0.05
+    coordinator.settings[SET_CURTAIL_NEGATIVE] = False
+    coordinator.settings["mode"] = Mode.AUTO
+    await controller.async_apply()
+    assert controller.curtailing
+    writes = written(number_calls)
+    assert writes[FEED_IN] == 0
+    assert writes[PV_LIMIT] == 450
 
 
 async def test_percent_pv_limit_reload_max_w_restores_original_percent(hass: HomeAssistant, entry, setup) -> None:

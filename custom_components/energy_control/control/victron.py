@@ -474,6 +474,7 @@ class VictronController:
                 # expects battery-side (DC) power.
                 battery_kw = -(power / limits.discharge_efficiency if power else limits.max_discharge) / 1000
             grid_kw = 0.0
+            curtail_neg = False
             curtail = False
             export_limit_w = 0.0
 
@@ -540,7 +541,7 @@ class VictronController:
                 # (offline since a reload added it): it could not be restored.
                 if key in originals:
                     await self._write_number(key, value)
-            await self._apply_pv_limit(desired, slot, now)
+            await self._apply_pv_limit(desired, slot, now, price_curtail=curtail_neg)
             self.desired = desired
             self.status = status
             self.last_error = None
@@ -964,14 +965,21 @@ class VictronController:
             "number", "set_value", {"entity_id": entity_id, "value": value}, blocking=True
         )
 
-    async def _apply_pv_limit(self, desired: Desired, slot: SlotPlan | None, now: datetime | None = None) -> None:
+    async def _apply_pv_limit(
+        self,
+        desired: Desired,
+        slot: SlotPlan | None,
+        now: datetime | None = None,
+        *,
+        price_curtail: bool = False,
+    ) -> None:
         if not self.config.get(CONF_PV_LIMIT_ENTITY):
             # Without a PV limiter only the feed-in limit can curtail.
             self.curtailing = desired.curtail and bool(self.config.get(CONF_FEED_IN_LIMIT_ENTITY))
             return
         max_w = float(self.config[CONF_PV_LIMIT_MAX_W])
         if desired.curtail:
-            if desired.export_limit_w <= 0 and slot is not None and slot.import_price < 0:
+            if price_curtail and slot is not None and slot.import_price < 0:
                 limit = 0.0  # importing is paid: produce nothing
             else:
                 fallback = 0.0
